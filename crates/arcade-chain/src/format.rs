@@ -25,6 +25,10 @@ pub struct Format {
     /// The stored 80-byte header stands in for a block of another shape (the ARCADE chain,
     /// crates/arcade-arc): the block's id is carried in its merkle root field.
     pub carried_id: bool,
+    /// Bitcoin Cash: an output script may start with a CashTokens prefix (0xEF, crate::cashtoken),
+    /// and a block's transactions after the coinbase are in txid order (CTOR), so a transaction may
+    /// come before the one it spends: a block's outputs are all added before any input is spent.
+    pub cash: bool,
 }
 
 impl Format {
@@ -37,6 +41,7 @@ impl Format {
         segwit: true,
         mweb: false,
         carried_id: false,
+        cash: false,
     };
     /// Litecoin: SegWit plus the MWEB extension block.
     pub const LITECOIN: Format = Format { mweb: true, ..Format::BITCOIN };
@@ -55,9 +60,12 @@ impl Format {
         segwit: false,
         mweb: false,
         carried_id: false,
+        cash: false,
     };
     /// The ARCADE chain as the store keeps it: its transactions are laid out as Dogecoin's.
     pub const ARCADE: Format = Format { segwit: false, carried_id: true, ..Format::BITCOIN };
+    /// Bitcoin Cash (Bitcoin Cash Node): Bitcoin's layout without SegWit, with CashTokens and CTOR.
+    pub const BITCOIN_CASH: Format = Format { segwit: false, cash: true, ..Format::BITCOIN };
 
     /// The block id of a header on this chain.
     pub fn block_id(&self, h: &Header) -> Hash256 {

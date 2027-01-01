@@ -656,12 +656,17 @@ pub fn coins_record(node: &Node, p: &ChainParams, h: u32) -> Option<Vec<u8>> {
 
 /// Height `h`'s coins record from its block's transactions, each spent coin from `recent` (made in the heights just before, as a
 /// [`Units`] walks them) or else from `lookup` (the transaction that made it and the height it was made at). The
-/// block's own transactions go into `recent` as they come, so a spend later in the same block or a later height finds
-/// them there. Only transactions that aren't coinbases go in: a coinbase's txid can repeat (BIP30), and `lookup` gives
+/// block's own transactions go into `recent` first, so a spend in the same block (before or after the transaction it
+/// spends: Bitcoin Cash sorts a block by txid) or a later height finds them there. Only transactions that aren't coinbases go in: a coinbase's txid can repeat (BIP30), and `lookup` gives
 /// the copy the store gives.
 fn coins_record_from(txs: &[arcade_chain::Tx], h: u32, mut recent: Option<&mut Recent>, lookup: &mut dyn FnMut(&arcade_chain::Hash256) -> Option<(arcade_chain::Tx, u32)>) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut n = 0u32;
+    if let Some(r) = recent.as_deref_mut() {
+        for tx in txs.iter().filter(|t| !t.is_coinbase()) {
+            r.add(tx.txid, h, tx.outputs.clone());
+        }
+    }
     for tx in txs {
         if !tx.is_coinbase() {
             for i in &tx.inputs {
@@ -686,9 +691,6 @@ fn coins_record_from(txs: &[arcade_chain::Tx], h: u32, mut recent: Option<&mut R
                 out.extend_from_slice(&script);
                 n += 1;
             }
-        }
-        if let Some(r) = recent.as_deref_mut().filter(|_| !tx.is_coinbase()) {
-            r.add(tx.txid, h, tx.outputs.clone());
         }
     }
     let mut rec = n.to_le_bytes().to_vec();
@@ -2221,6 +2223,30 @@ mod tests {
         assert!(alone.iter().all(|r| r.is_some()));
         assert_eq!(by_lookup, 6);
         assert_eq!(asked.get(), 3, "only the two coinbase spends and the older coin are looked up");
+    }
+
+    /// Bitcoin Cash sorts a block by txid, so a spend can come before the transaction it spends: that coin comes from the
+    /// block itself, never from the store (which may hold the block sealed), and a CashTokens output's record keeps its
+    /// token prefix, as a coins proof compares it with the transaction.
+    #[test]
+    fn a_coin_made_later_in_the_same_block_is_read_from_the_block() {
+        let mut token = vec![0xef];
+        token.extend([7u8; 32]);
+        token.extend([0x10, 0x01, 0x51]);
+        // 2 spends 5, which comes after it and spends 1, made at height 3.
+        let (old, child, mut parent) = (tx(1, &[(9, 0)], &[1]), tx(2, &[(5, 0)], &[2]), tx(5, &[(1, 0)], &[5]));
+        parent.outputs[0].script_pubkey = token.clone();
+        let mut asked = Vec::new();
+        let mut lookup = |id: &arcade_chain::Hash256| {
+            asked.push(id.0[0]);
+            (*id == old.txid).then(|| (old.clone(), 3))
+        };
+        let rec = coins_record_from(&[child, parent], 8, Some(&mut Recent::default()), &mut lookup).expect("both coins found");
+        assert_eq!(asked, [1], "only the older coin is looked up");
+        let run = arcade_arc::segment::Run::of_bytes(&rec);
+        let (a, b) = (arcade_arc::registry::coins_entry(&run, 0, 0).unwrap(), arcade_arc::registry::coins_entry(&run, 0, 1).unwrap());
+        assert_eq!((a.txid[0], a.value, a.made_at, a.coinbase, a.script), (5, 5, 8, false, token));
+        assert_eq!((b.txid[0], b.made_at), (1, 3));
     }
 
     #[test]

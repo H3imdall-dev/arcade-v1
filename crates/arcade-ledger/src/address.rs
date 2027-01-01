@@ -28,6 +28,9 @@ pub fn decode_base58check(s: &str) -> Option<(u8, Vec<u8>)> {
 /// The address an output pays, as the arcade names it: P2PKH and P2PK with the chain's
 /// pubkeyhash version, P2SH with its scripthash version. None for everything else.
 pub fn address_of(script: &[u8], p: &ChainParams) -> Option<String> {
+    if let Some(prefix) = cashaddr_prefix(p) {
+        return cash_address_of(prefix, script, false);
+    }
     match classify(script) {
         ScriptKind::P2pkh(h) => Some(base58check(p.p2pkh_version, &h)),
         ScriptKind::P2pk(k) => Some(base58check(p.p2pkh_version, &hash160(&k))),
@@ -38,6 +41,9 @@ pub fn address_of(script: &[u8], p: &ChainParams) -> Option<String> {
 
 /// Only P2PKH / P2SH count as a sender (tx.py determine_sender).
 pub fn sender_address_of(script: &[u8], p: &ChainParams) -> Option<String> {
+    if let Some(prefix) = cashaddr_prefix(p) {
+        return cash_address_of(prefix, script, true);
+    }
     match classify(script) {
         ScriptKind::P2pkh(h) => Some(base58check(p.p2pkh_version, &h)),
         ScriptKind::P2sh(h) => Some(base58check(p.p2sh_version, &h)),
@@ -76,6 +82,10 @@ pub fn legacy_p2sh_version(p: &ChainParams) -> Option<u8> {
 /// (P2WPKH, P2WSH) and v1 (P2TR) addresses. None for another chain's address or a bad one.
 /// For lookups (balances, history, explorer) and for paying to an address.
 pub fn script_for_address(p: &ChainParams, a: &str) -> Option<Vec<u8>> {
+    // Bitcoin Cash: CashAddr, or the Base58 form it had before (still taken by its wallets).
+    if let Some(s) = cashaddr_prefix(p).and_then(|prefix| cash_script_for_address(prefix, a)) {
+        return Some(s);
+    }
     if let Some(hrp) = p.bech32_hrp {
         if a.len() > hrp.len() + 1 && a[..hrp.len() + 1].eq_ignore_ascii_case(&format!("{hrp}1")) {
             let (ver, prog) = bech32::decode_segwit(hrp, a)?;
@@ -132,6 +142,9 @@ pub fn wallet_address_of(script: &[u8], p: &ChainParams) -> Option<String> {
 /// hash160 of a P2PKH address of chain `p`; None for P2SH, another chain's version byte or a
 /// bad payload. For the wallet's own spend paths, which sign for P2PKH keys only.
 pub fn p2pkh_hash_of(p: &ChainParams, a: &str) -> Option<[u8; 20]> {
+    if let Some((kind, h)) = cashaddr_prefix(p).and_then(|prefix| cashaddr::decode(prefix, a)) {
+        return matches!(kind, cashaddr::P2PKH | cashaddr::TOKEN_P2PKH).then(|| h.try_into().ok()).flatten();
+    }
     let (v, h) = decode_base58check(a)?;
     if v != p.p2pkh_version {
         return None;
@@ -280,6 +293,164 @@ pub mod bech32 {
     }
 }
 
+/// CashAddr (Bitcoin Cash's addresses; Bitcoin Cash Node cashaddr.cpp, cashaddrenc.cpp): `prefix:payload`, the
+/// payload base32 (bech32's alphabet) of a version byte and a hash, with a 40-bit BCH checksum over the prefix too.
+/// The version byte is `type << 3 | size`: type 0 P2PKH, 1 P2SH, 2 and 3 the same for a wallet that takes tokens;
+/// size 0 for 20-byte hashes, 3 for 32 (P2SH32).
+pub mod cashaddr {
+    const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+    pub const P2PKH: u8 = 0;
+    pub const P2SH: u8 = 1;
+    pub const TOKEN_P2PKH: u8 = 2;
+    pub const TOKEN_P2SH: u8 = 3;
+
+    fn polymod(v: &[u8]) -> u64 {
+        let mut c: u64 = 1;
+        for &d in v {
+            let c0 = (c >> 35) as u8;
+            c = ((c & 0x07_ffff_ffff) << 5) ^ d as u64;
+            for (i, g) in [0x98_f2bc_8e61u64, 0x79_b76d_99e2, 0xf3_3e5f_b3c4, 0xae_2eab_e2a8, 0x1e_4f43_e470].iter().enumerate() {
+                if c0 & (1 << i) != 0 {
+                    c ^= g;
+                }
+            }
+        }
+        c ^ 1
+    }
+
+    fn expand(prefix: &str) -> Vec<u8> {
+        let mut v: Vec<u8> = prefix.bytes().map(|b| b & 0x1f).collect();
+        v.push(0);
+        v
+    }
+
+    fn convert(data: &[u8], from: u32, to: u32, pad: bool) -> Option<Vec<u8>> {
+        let (mut acc, mut bits, mut out) = (0u32, 0u32, Vec::new());
+        let max = (1u32 << to) - 1;
+        for &d in data {
+            if (d as u32) >> from != 0 {
+                return None;
+            }
+            acc = (acc << from) | d as u32;
+            bits += from;
+            while bits >= to {
+                bits -= to;
+                out.push(((acc >> bits) & max) as u8);
+            }
+        }
+        if pad {
+            if bits > 0 {
+                out.push(((acc << (to - bits)) & max) as u8);
+            }
+        } else if bits >= from || ((acc << (to - bits)) & max) != 0 {
+            return None;
+        }
+        Some(out)
+    }
+
+    fn size_code(len: usize) -> Option<u8> {
+        Some(match len {
+            20 => 0,
+            24 => 1,
+            28 => 2,
+            32 => 3,
+            40 => 4,
+            48 => 5,
+            56 => 6,
+            64 => 7,
+            _ => return None,
+        })
+    }
+
+    /// The address of a hash of this type, under `prefix`.
+    pub fn encode(prefix: &str, kind: u8, hash: &[u8]) -> Option<String> {
+        let mut payload = vec![(kind << 3) | size_code(hash.len())?];
+        payload.extend_from_slice(hash);
+        let data = convert(&payload, 8, 5, true)?;
+        let mut v = expand(prefix);
+        v.extend_from_slice(&data);
+        v.extend_from_slice(&[0; 8]);
+        let m = polymod(&v);
+        let mut s = format!("{prefix}:");
+        for d in data.iter().copied().chain((0..8).map(|i| ((m >> (5 * (7 - i))) & 0x1f) as u8)) {
+            s.push(CHARSET[d as usize] as char);
+        }
+        Some(s)
+    }
+
+    /// (type, hash) of an address under `prefix`; the prefix may be left off. One case only, as Bitcoin Cash Node.
+    pub fn decode(prefix: &str, a: &str) -> Option<(u8, Vec<u8>)> {
+        if a.bytes().any(|b| b.is_ascii_lowercase()) && a.bytes().any(|b| b.is_ascii_uppercase()) {
+            return None;
+        }
+        let a = a.to_ascii_lowercase();
+        let body = match a.split_once(':') {
+            Some((p, b)) if p == prefix => b,
+            Some(_) => return None,
+            None => a.as_str(),
+        };
+        let data: Vec<u8> = body.bytes().map(|b| CHARSET.iter().position(|&c| c == b).map(|i| i as u8)).collect::<Option<_>>()?;
+        if data.len() < 8 + 1 {
+            return None;
+        }
+        let mut v = expand(prefix);
+        v.extend_from_slice(&data);
+        if polymod(&v) != 0 {
+            return None;
+        }
+        let payload = convert(&data[..data.len() - 8], 5, 8, false)?;
+        let (&ver, hash) = payload.split_first()?;
+        if ver & 0x80 != 0 || size_code(hash.len())? != ver & 7 {
+            return None;
+        }
+        Some((ver >> 3, hash.to_vec()))
+    }
+}
+
+/// The CashAddr prefix of a Bitcoin Cash network; None for other chains.
+pub fn cashaddr_prefix(p: &ChainParams) -> Option<&'static str> {
+    match p.key {
+        "bch" => Some("bitcoincash"),
+        "bchtest" | "bchchip" => Some("bchtest"),
+        _ => None,
+    }
+}
+
+/// P2SH32's output script (Bitcoin Cash, May 2023): OP_HASH256 <32 bytes> OP_EQUAL.
+pub fn p2sh32_script(h: &[u8; 32]) -> Vec<u8> {
+    let mut s = vec![0xaa, 0x20];
+    s.extend_from_slice(h);
+    s.push(0x87);
+    s
+}
+
+/// A Bitcoin Cash output's CashAddr: P2PKH (and P2PK, by its key's hash), P2SH and P2SH32; the token prefix of a
+/// token coin read past (the address is its locking script's, of the plain type).
+fn cash_address_of(prefix: &str, script: &[u8], sender: bool) -> Option<String> {
+    let script = arcade_chain::cashtoken::locking(script);
+    if script.len() == 35 && script[..2] == [0xaa, 0x20] && script[34] == 0x87 {
+        return cashaddr::encode(prefix, cashaddr::P2SH, &script[2..34]);
+    }
+    match classify(script) {
+        ScriptKind::P2pkh(h) => cashaddr::encode(prefix, cashaddr::P2PKH, &h),
+        ScriptKind::P2pk(k) if !sender => cashaddr::encode(prefix, cashaddr::P2PKH, &hash160(&k)),
+        ScriptKind::P2sh(h) => cashaddr::encode(prefix, cashaddr::P2SH, &h),
+        _ => None,
+    }
+}
+
+/// The output script a CashAddr pays (a token-aware address pays the same script; the tokens go in the prefix).
+fn cash_script_for_address(prefix: &str, a: &str) -> Option<Vec<u8>> {
+    let (kind, h) = cashaddr::decode(prefix, a)?;
+    match (kind, h.len()) {
+        (cashaddr::P2PKH | cashaddr::TOKEN_P2PKH, 20) => Some(p2pkh_script(&h.try_into().ok()?)),
+        (cashaddr::P2SH | cashaddr::TOKEN_P2SH, 20) => Some(p2sh_script(&h.try_into().ok()?)),
+        (cashaddr::P2SH | cashaddr::TOKEN_P2SH, 32) => Some(p2sh32_script(&h.try_into().ok()?)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,5 +514,43 @@ mod tests {
         // 20-byte payloads only.
         let long = base58check(DIGIBYTE_MAIN.p2pkh_version, &[7u8; 21]);
         assert_eq!(script_for_address(&DIGIBYTE_MAIN, &long), None);
+    }
+
+    /// Bitcoin Cash Node's cashaddr_token_types.json: every type and size encodes to its address and back.
+    #[test]
+    fn bitcoin_cash_node_cashaddr_vectors() {
+        let v: serde_json::Value = serde_json::from_str(include_str!("../testdata/bchn/cashaddr_token_types.json")).unwrap();
+        let v = v.as_array().unwrap();
+        assert_eq!(v.len(), 67);
+        for t in v {
+            let a = t["cashaddr"].as_str().unwrap();
+            let (prefix, _) = a.split_once(':').unwrap();
+            let hash = hex::decode(t["payload"].as_str().unwrap()).unwrap();
+            let kind = t["type"].as_u64().unwrap() as u8;
+            assert_eq!(cashaddr::encode(prefix, kind, &hash).as_deref(), Some(a), "{t}");
+            assert_eq!(cashaddr::decode(prefix, a), Some((kind, hash.clone())), "{t}");
+            assert_eq!(cashaddr::decode(prefix, &a.to_ascii_uppercase()), Some((kind, hash)), "{t}");
+        }
+    }
+
+    #[test]
+    fn bitcoin_cash_addresses() {
+        use arcade_chain::params::{BITCOIN_CASH_MAIN as M, BITCOIN_CASH_TEST as T};
+        let h: [u8; 20] = hex::decode("76a04053bda0a88bda5177b86a15c3b29f559873").unwrap().try_into().unwrap();
+        let s = p2pkh_script(&h);
+        assert_eq!(address_of(&s, &M).as_deref(), Some("bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a"));
+        assert_eq!(address_of(&p2sh_script(&h), &M).as_deref(), Some("bitcoincash:ppm2qsznhks23z7629mms6s4cwef74vcwvn0h829pq"));
+        // Paid from the address, its prefix left off, or its Base58 form; a token-aware one pays the same script.
+        for a in ["bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a", "qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a", "1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu", "bitcoincash:zpm2qsznhks23z7629mms6s4cwef74vcwvrqekrq9w"] {
+            assert_eq!(script_for_address(&M, a), Some(s.clone()), "{a}");
+        }
+        // Not the testnet's, nor a broken one.
+        assert_eq!(script_for_address(&T, "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a"), None);
+        assert_eq!(script_for_address(&M, "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6b"), None);
+        assert!(address_of(&s, &T).unwrap().starts_with("bchtest:q"));
+        // A token coin's address is its locking script's.
+        let t = arcade_chain::cashtoken::Token { category: [1; 32], bitfield: 0x10, commitment: vec![], amount: 5 };
+        assert_eq!(address_of(&arcade_chain::cashtoken::wrap(&t, &s), &M), address_of(&s, &M));
+        assert_eq!(p2pkh_hash_of(&M, "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a"), Some(h));
     }
 }

@@ -16,7 +16,7 @@ use std::io::{BufRead, Write};
 /// Chain keys: a bare first value that is one goes to `chain`; an amount may end in one (or arcade/arcadetest).
 pub const CHAIN_KEYS: &[&str] = &[
     "arc", "arctest", "pep", "peptest", "doge", "dogetest", "dgb", "dgbtest", "ltc", "ltctest", "btc", "btctest", "bel", "lky", "shic",
-    "jkc", "kot", "flop", "wjk",
+    "jkc", "kot", "flop", "wjk", "bch", "bchtest", "bchchip",
 ];
 
 /// The order help lists areas in (arcaded's commands::AREAS); an area not here comes last.

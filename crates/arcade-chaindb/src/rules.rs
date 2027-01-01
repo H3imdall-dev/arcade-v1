@@ -68,6 +68,34 @@ pub fn check(params: &ChainParams, blk: &Block, height: u32, spent: &[Vec<Spent>
     check_info(params, blk, height, spent, scripts, mtp).map(|_| ())
 }
 
+/// CHIP-2025-03's tick-counted rules for the transactions of a block at `height` under faster blocks: a coinbase output
+/// spent 60,000 ticks on at the earliest; a height lock time L passed once the block's tick is over 600 × L; a BIP68
+/// height lock of n blocks (with CSV on) once 600 × n ticks have passed since the coin's block.
+fn fast_tx_rules(s: &arcade_chain::fastblocks::Schedule, height: u32, csv_on: bool, txs: &[Tx], spent: &[Vec<Spent>]) -> Result<(), (Hash256, String)> {
+    use arcade_chain::fastblocks::LOCKTIME_THRESHOLD;
+    for (tx, sp) in txs.iter().zip(spent) {
+        if tx.is_coinbase() {
+            continue;
+        }
+        if let Some(c) = sp.iter().find(|c| c.coinbase && !s.coinbase_mature(c.height, height)) {
+            return Err((tx.txid, format!("spends a coinbase from height {} before 60,000 ticks (bad-txns-premature-spend-of-coinbase)", c.height)));
+        }
+        let all_final = tx.inputs.iter().all(|i| i.sequence == u32::MAX);
+        if tx.lock_time != 0 && tx.lock_time < LOCKTIME_THRESHOLD && !all_final && !s.height_lock_past(tx.lock_time, height) {
+            return Err((tx.txid, format!("not final: lock time {} not passed in ticks (bad-txns-nonfinal)", tx.lock_time)));
+        }
+        if csv_on && tx.version as u32 >= 2 {
+            for (inp, c) in tx.inputs.iter().zip(sp) {
+                let q = inp.sequence;
+                if q & sigops::SEQUENCE_DISABLE == 0 && q & sigops::SEQUENCE_TYPE_TIME == 0 && !s.height_sequence_mature(q & sigops::SEQUENCE_MASK, c.height, height) {
+                    return Err((tx.txid, "relative lock time not reached in ticks (bad-txns-nonfinal, BIP68)".into()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether the chain's blocks can be staked: only there does a coinstake's shape mean anything.
 pub(crate) fn stakes(params: &ChainParams) -> bool {
     params.value_rules.as_ref().is_some_and(|v| v.stake_reward.is_some())
@@ -110,6 +138,8 @@ pub fn check_info(params: &ChainParams, blk: &Block, height: u32, spent: &[Vec<S
     // rules are on at this height.
     let on = br.map_or(0, |b| (b.script_flags)(height));
     let (witness_on, csv_on) = (on & SCRIPT_WITNESS != 0, on & SCRIPT_CHECKSEQUENCEVERIFY != 0);
+    // Bitcoin Cash's faster blocks (arcade_chain::fastblocks; on chipnet only): ticks, and a coinbase always final.
+    let fast = Some(arcade_chain::fastblocks::schedule(params.key)).filter(|s| params.format.cash && s.active_at(height));
     // BIP113: lock times against the median time past of the block before, once CSV is on.
     let prev_mtp = if csv_on {
         match mtp(height - 1) {
@@ -129,8 +159,11 @@ pub fn check_info(params: &ChainParams, blk: &Block, height: u32, spent: &[Vec<S
         let around = 80 + blk.auxpow.as_ref().map_or(0, |a| a.raw.len() - a.coinbase.raw.len() + stripped(&a.coinbase)) + varint_len(blk.txs.len() as u64)
             + blk.sig.as_ref().map_or(0, |g| varint_len(g.len() as u64) + g.len()) + extra;
         let size = around + blk.txs.iter().map(stripped).sum::<usize>();
-        if blk.txs.len() > br.max_block_size || size > br.max_block_size {
-            return Err(broke(&cb.txid, format!("block is {size} bytes, over {} (bad-blk-length)", br.max_block_size)));
+        // A cash chain's limit is ABLA's, from the chain before the block (crate::ablastate, checked by the callers);
+        // here only Bitcoin Cash Node's context-free 2 GB (CheckBlock).
+        let max_size = if params.format.cash { arcade_chain::abla::MAX_CONSENSUS_BLOCK_SIZE as usize } else { br.max_block_size };
+        if blk.txs.len() > max_size || size > max_size {
+            return Err(broke(&cb.txid, format!("block is {size} bytes, over {max_size} (bad-blk-length)")));
         }
         let weight = size * 3 + around + blk.txs.iter().map(|t| t.raw.len()).sum::<usize>();
         if weight > br.max_block_weight {
@@ -158,13 +191,29 @@ pub fn check_info(params: &ChainParams, blk: &Block, height: u32, spent: &[Vec<S
             if stripped(tx) > br.max_block_size {
                 return Err(broke(&tx.txid, "transaction over the size limit (bad-txns-oversize)".into()));
             }
-            if !sigops::is_final(tx, height, prev_mtp.unwrap_or(blk.header.time)) {
+            if !(fast.is_some() && tx.is_coinbase()) && !sigops::is_final(tx, height, prev_mtp.unwrap_or(blk.header.time)) {
                 return Err(broke(&tx.txid, format!("not final: lock time {} (bad-txns-nonfinal)", tx.lock_time)));
             }
             cost += 4 * sigops::legacy_sig_ops(tx) as u64;
         }
         if cost > 4 * br.max_sigops as u64 {
             return Err(broke(&cb.txid, format!("signature-operation cost {cost}, over {} (bad-blk-sigops)", 4 * br.max_sigops as u64)));
+        }
+    }
+    // Bitcoin Cash's rules that need no scripts (arcade_chain::bch): CTOR's order, transaction sizes and versions,
+    // CashTokens. With the block rules (watched or enforced as they are).
+    if let (Some(_), true, Some(up)) = (&br, params.format.cash, arcade_chain::bch::upgrades(params.key)) {
+        use arcade_chain::bch;
+        bch::check_order(&up, height, &blk.txs).map_err(|why| broke(&cb.txid, why))?;
+        for (tx, sp) in blk.txs.iter().zip(spent) {
+            bch::check_tx_shape(&up, height, tx).map_err(|why| broke(&tx.txid, why))?;
+            let coins: Vec<bch::SpentCoin> = sp.iter().map(|s| bch::SpentCoin { script: s.script, height: s.height }).collect();
+            bch::check_tokens(&up, height, tx, &coins).map_err(|why| broke(&tx.txid, why))?;
+        }
+        // Under faster blocks (CHIP-2025-03) the rules that count blocks count ticks: coinbase maturity, height lock
+        // times and BIP68 height locks (stricter than the block counts checked with the other rules, which they imply).
+        if let Some(s) = fast {
+            fast_tx_rules(&s, height, csv_on, &blk.txs, spent).map_err(|(tx, why)| broke(&tx, why))?;
         }
     }
     let (mut fees, mut coinbase_out) = (0u128, 0u128);
@@ -175,6 +224,10 @@ pub fn check_info(params: &ChainParams, blk: &Block, height: u32, spent: &[Vec<S
     // cores (run_scripts). A rule broken further on is only reported once the scripts queued
     // before it have passed, so a block gets the same answer as checking one input at a time.
     let mut jobs: Vec<ScriptJob> = Vec::new();
+    // A Bitcoin Cash network's upgrade heights: its scripts run on arcade_bchvm (None: not one, or one whose
+    // heights aren't known here, whose scripts then aren't run).
+    let bch_heights = if params.format.cash { arcade_bchvm::flags::heights(params.key) } else { None };
+    let scripts = scripts.filter(|_| !params.format.cash || bch_heights.is_some());
     let mut each_tx = || -> Result<(), Broken> {
         for (i, (tx, sp)) in blk.txs.iter().zip(spent).enumerate() {
             let mut value_in = 0u128;
@@ -222,10 +275,18 @@ pub fn check_info(params: &ChainParams, blk: &Block, height: u32, spent: &[Vec<S
                 }
                 if let Some(flags) = scripts {
                     let prefix = (br.sighash_prefix)(height);
+                    // Bitcoin Cash: its own script machine (arcade_bchvm), with its own flags at this height.
+                    let (flags, bch) = match bch_heights {
+                        Some(h) => {
+                            let f = arcade_bchvm::flags::block_flags(&h, height);
+                            (f, Some(BchJob { enforce: f & arcade_bchvm::flags::SCRIPT_ENFORCE_SIGCHECKS != 0, block_max: arcade_bchvm::flags::max_block_sigchecks(br.max_block_size as u64) }))
+                        }
+                        None => (flags, None),
+                    };
                     let mut from = 0;
                     while from < sp.len() {
                         let to = (from + SCRIPT_CHUNK).min(sp.len());
-                        jobs.push(ScriptJob { tx: i, from, to, flags, prefix });
+                        jobs.push(ScriptJob { tx: i, from, to, flags, prefix, bch });
                         from = to;
                     }
                 }
@@ -327,6 +388,40 @@ struct ScriptJob {
     to: usize,
     flags: u32,
     prefix: Option<&'static [u8; 32]>,
+    /// Bitcoin Cash: run on arcade_bchvm (`flags` are its flags), with these SigChecks limits.
+    bch: Option<BchJob>,
+}
+
+/// Bitcoin Cash Node's SigChecks limits (ConnectBlock): per transaction MAX_TX_SIGCHECKS once Phonon enforces them
+/// (20,000 before, TxSigCheckLimiter::getDisabled), per block its size limit / 141.
+#[derive(Debug, Clone, Copy)]
+struct BchJob {
+    enforce: bool,
+    block_max: u64,
+}
+
+/// The transactions of a block as arcade_bchvm reads them: each with the coins it spends (None for the coinbase).
+struct BchTxs<'a> {
+    ctx: Vec<Option<arcade_bchvm::TxContext<'a>>>,
+}
+
+fn bch_coins<'a>(blk: &Block, spent: &'a [Vec<Spent>]) -> Vec<Vec<arcade_bchvm::Coin<'a>>> {
+    spent.iter().take(blk.txs.len()).map(|sp| sp.iter().map(|s| arcade_bchvm::Coin { value: s.value, script: s.script }).collect()).collect()
+}
+
+fn bch_txs<'a>(blk: &'a Block, coins: &'a [Vec<arcade_bchvm::Coin<'a>>]) -> BchTxs<'a> {
+    BchTxs { ctx: blk.txs.iter().zip(coins).map(|(t, c)| (!t.is_coinbase() && c.len() == t.inputs.len()).then(|| arcade_bchvm::TxContext::new(t, c))).collect() }
+}
+
+/// After every script passed: the SigChecks limits, the first transaction over its limit, then the block's.
+fn bch_sigcheck_limits(blk: &Block, jobs: &[ScriptJob], per_tx: &[u64]) -> Option<Broken> {
+    let b = jobs.iter().find_map(|j| j.bch)?;
+    let tx_max = if b.enforce { arcade_bchvm::MAX_TX_SIGCHECKS } else { 20_000 };
+    if let Some((i, n)) = per_tx.iter().enumerate().find(|(_, n)| **n > tx_max) {
+        return Some(Broken { tx: blk.txs[i].txid, why: format!("{n} SigChecks, over {tx_max} (too-many-sigchecks)") });
+    }
+    let total: u64 = per_tx.iter().sum();
+    (total > b.block_max).then(|| Broken { tx: blk.txs[0].txid, why: format!("{total} SigChecks in the block, over {} (blk-bad-inputs)", b.block_max) })
 }
 
 /// Threads that check scripts: ARCADE_SCRIPT_THREADS, or every core but one (at least one), within the CPU share
@@ -337,9 +432,23 @@ pub fn script_threads() -> usize {
     set.unwrap_or_else(|| crate::cpushare::threads(crate::cpushare::all_cores().saturating_sub(1).max(1)))
 }
 
-/// One job's inputs, in order: the first that fails, as the block's reason.
-fn run_job(blk: &Block, spent: &[Vec<Spent>], j: &ScriptJob) -> Result<(), Broken> {
+/// One job's inputs, in order: the first that fails, as the block's reason; else the SigChecks they made (Bitcoin
+/// Cash; 0 elsewhere).
+fn run_job(blk: &Block, spent: &[Vec<Spent>], j: &ScriptJob, bch: Option<&BchTxs>) -> Result<u64, Broken> {
     let (tx, sp) = (&blk.txs[j.tx], &spent[j.tx]);
+    if j.bch.is_some() {
+        let Some(ctx) = bch.and_then(|b| b.ctx[j.tx].as_ref()) else {
+            return Err(Broken { tx: tx.txid, why: "the coins it spends aren't all known (mandatory-script-verify-flag-failed)".into() });
+        };
+        let mut checks = 0u64;
+        for i in j.from..j.to {
+            match arcade_bchvm::verify_input(ctx, i, j.flags) {
+                Ok(m) => checks += m.sig_checks as u64,
+                Err(e) => return Err(Broken { tx: tx.txid, why: format!("input {i}: script check failed ({e}) (mandatory-script-verify-flag-failed)") }),
+            }
+        }
+        return Ok(checks);
+    }
     let bytes = script_bytes(tx);
     // Taproot needs every coin the transaction spends.
     let all: Vec<bitcoinconsensus::Utxo> = if j.flags & SCRIPT_TAPROOT != 0 {
@@ -355,7 +464,7 @@ fn run_job(blk: &Block, spent: &[Vec<Spent>], j: &ScriptJob) -> Result<(), Broke
             return Err(Broken { tx: tx.txid, why: format!("input {i}: script check failed ({e:?}) (mandatory-script-verify-flag-failed)") });
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 /// Run the queued scripts, on several threads when there are enough of them. The answer is the
@@ -375,8 +484,28 @@ thread_local! {
 fn run_scripts_on(blk: &Block, spent: &[Vec<Spent>], jobs: &[ScriptJob], threads: usize) -> Option<Broken> {
     let inputs: usize = jobs.iter().map(|j| j.to - j.from).sum();
     let threads = threads.min(jobs.len());
+    let cash = jobs.iter().any(|j| j.bch.is_some());
+    let coins = if cash { bch_coins(blk, spent) } else { Vec::new() };
+    let bch = cash.then(|| bch_txs(blk, &coins));
+    let bch = bch.as_ref();
+    let per_tx: Vec<std::sync::atomic::AtomicU64> = (0..if cash { blk.txs.len() } else { 0 }).map(|_| Default::default()).collect();
+    let tally = |j: &ScriptJob, n: u64| {
+        if let Some(t) = per_tx.get(j.tx) {
+            t.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+    let limits = || -> Option<Broken> {
+        let v: Vec<u64> = per_tx.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        if cash { bch_sigcheck_limits(blk, jobs, &v) } else { None }
+    };
     if threads <= 1 || inputs < SCRIPT_PARALLEL_MIN {
-        return jobs.iter().find_map(|j| run_job(blk, spent, j).err());
+        for j in jobs {
+            match run_job(blk, spent, j, bch) {
+                Ok(n) => tally(j, n),
+                Err(b) => return Some(b),
+            }
+        }
+        return limits();
     }
     use std::sync::atomic::{AtomicUsize, Ordering};
     let next = AtomicUsize::new(0);
@@ -389,11 +518,14 @@ fn run_scripts_on(blk: &Block, spent: &[Vec<Spent>], jobs: &[ScriptJob], threads
         if k >= jobs.len() || k > first_bad.load(Ordering::Relaxed) {
             return;
         }
-        if let Err(b) = run_job(blk, spent, &jobs[k]) {
-            let mut r = reason.lock().unwrap_or_else(|e| e.into_inner());
-            if r.as_ref().is_none_or(|(at, _)| k < *at) {
-                *r = Some((k, b));
-                first_bad.fetch_min(k, Ordering::Relaxed);
+        match run_job(blk, spent, &jobs[k], bch) {
+            Ok(n) => tally(&jobs[k], n),
+            Err(b) => {
+                let mut r = reason.lock().unwrap_or_else(|e| e.into_inner());
+                if r.as_ref().is_none_or(|(at, _)| k < *at) {
+                    *r = Some((k, b));
+                    first_bad.fetch_min(k, Ordering::Relaxed);
+                }
             }
         }
     };
@@ -403,7 +535,7 @@ fn run_scripts_on(blk: &Block, spent: &[Vec<Spent>], jobs: &[ScriptJob], threads
         }
         work();
     });
-    reason.into_inner().unwrap_or_else(|e| e.into_inner()).map(|(_, b)| b)
+    reason.into_inner().unwrap_or_else(|e| e.into_inner()).map(|(_, b)| b).or_else(limits)
 }
 
 // ---------------- watching rules not switched on ----------------
@@ -640,6 +772,10 @@ pub fn replay(db: &crate::ChainDb, params: &ChainParams, from: u32, to: u32, thr
         })
     });
     let b_height = &b_height;
+    // Bitcoin Cash's size limit (ABLA, crate::ablastate) follows the chain in order: every block's, from the stored
+    // blocks' sizes, before the blocks are checked in parallel.
+    let abla = db.abla_limits(params, from, to).ok().flatten().map(|(l, _)| l);
+    let abla = abla.as_deref();
     let started = crate::pace::worker_started();
     std::thread::scope(|sc| {
         for _ in 0..threads.max(1) {
@@ -675,6 +811,15 @@ pub fn replay(db: &crate::ChainDb, params: &ChainParams, from: u32, to: u32, thr
                             part.no_body += 1;
                             continue;
                         };
+                        if let Some(Some(limit)) = abla.and_then(|l| l.get((h - from) as usize)) {
+                            let size = crate::ablastate::block_size(&blk);
+                            if let Err(why) = arcade_chain::abla::ChainAbla::check_size(blk.txs.len() as u64, size, *limit) {
+                                part.broken_count += 1;
+                                part.broken.push((h, hash.to_hex(), format!("tx {}: {why}", blk.txs[0].txid)));
+                                part.checked += 1;
+                                continue;
+                            }
+                        }
                         // The coins its inputs spend.
                         let mut coins: Vec<Vec<(u64, Vec<u8>, u32, bool, bool)>> = Vec::with_capacity(blk.txs.len());
                         let mut ok = true;
@@ -825,7 +970,7 @@ mod tests {
             let mut from = 0;
             while from < sp.len() {
                 let to = (from + SCRIPT_CHUNK).min(sp.len());
-                jobs.push(ScriptJob { tx: t, from, to, flags: SCRIPT_P2SH, prefix: None });
+                jobs.push(ScriptJob { tx: t, from, to, flags: SCRIPT_P2SH, prefix: None, bch: None });
                 from = to;
             }
         }
@@ -858,6 +1003,46 @@ mod tests {
         let last = spent_with(&[(12, 39)]);
         let b = run_scripts_on(&blk, &last, &jobs_for(&last), 8).expect("fails");
         assert_eq!((b.tx, b.why.starts_with("input 39:")), (blk.txs[12].txid, true));
+    }
+
+    /// On a Bitcoin Cash network the scripts run on arcade_bchvm, on all cores, with the same answer as one input at a
+    /// time; and its SigChecks limits hold per transaction and per block.
+    #[test]
+    fn bitcoin_cash_scripts_run_on_its_own_machine() {
+        use super::{bch_sigcheck_limits, BchJob};
+        let blk = block_of(12, 40);
+        let (yes, no): (&[u8], &[u8]) = (&[0x51], &[0x00]);
+        let spent_with = |bad: &[(usize, usize)]| -> Vec<Vec<Spent>> {
+            (0..blk.txs.len()).map(|t| if t == 0 { Vec::new() } else {
+                (0..40).map(|i| Spent { value: 1, script: if bad.contains(&(t, i)) { no } else { yes }, height: 1, coinbase: false, pegout: false }).collect()
+            }).collect()
+        };
+        let flags = arcade_bchvm::flags::block_flags(&arcade_bchvm::flags::TEST4, 340_000);
+        let bch = Some(BchJob { enforce: true, block_max: 2_000_000 / 141 });
+        let jobs = |spent: &[Vec<Spent>]| -> Vec<ScriptJob> {
+            jobs_for(spent).into_iter().map(|j| ScriptJob { flags, bch, ..j }).collect()
+        };
+        let good = spent_with(&[]);
+        for threads in [1, 2, 8] {
+            assert!(run_scripts_on(&blk, &good, &jobs(&good), threads).is_none(), "{threads} threads");
+        }
+        let bad = spent_with(&[(9, 1), (5, 37), (5, 20)]);
+        for threads in [1, 2, 8] {
+            let b = run_scripts_on(&blk, &bad, &jobs(&bad), threads).expect("fails");
+            assert_eq!(b.tx, blk.txs[5].txid, "{threads} threads");
+            assert!(b.why.starts_with("input 20: script check failed (EVAL_FALSE)"), "{}", b.why);
+        }
+        // SigChecks: 3000 a transaction (20,000 before Phonon), size / 141 a block.
+        let j = jobs(&good);
+        let mut per = vec![0u64; blk.txs.len()];
+        per[3] = 3000;
+        assert!(bch_sigcheck_limits(&blk, &j, &per).is_none());
+        per[3] = 3001;
+        assert_eq!(bch_sigcheck_limits(&blk, &j, &per).unwrap().tx, blk.txs[3].txid);
+        let old: Vec<ScriptJob> = j.iter().map(|x| ScriptJob { bch: Some(BchJob { enforce: false, block_max: 1_000_000 }), ..*x }).collect();
+        assert!(bch_sigcheck_limits(&blk, &old, &per).is_none());
+        let per = vec![2_000_000 / 141 / 10; blk.txs.len()];
+        assert!(bch_sigcheck_limits(&blk, &j, &per).unwrap().why.contains("blk-bad-inputs"));
     }
 
     fn hex(s: &str) -> Vec<u8> {

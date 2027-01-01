@@ -12,6 +12,7 @@ pub mod content;
 pub mod digidollar;
 pub mod hdplay;
 pub mod dproto;
+pub mod cashtokens;
 pub mod dunes;
 pub mod engine;
 pub mod extract;

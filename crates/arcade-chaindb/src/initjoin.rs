@@ -29,6 +29,10 @@
 //! two differences: a txid made twice spends the later copy made before the spend, and a txid is
 //! matched in full, not by its tx index prefix.
 //!
+//! Bitcoin Cash (CTOR, `Emit::outputs_first`): a transaction may spend an output made further down its own block, as
+//! connect_one allows there. An output's key then carries position 0, so it sorts before every spend of its block (a
+//! spend is never at position 0, the coinbase), and its real position goes in its value.
+//!
 //! Scratch: about 90 bytes per output and 55 per input from the block where the budget was
 //! passed (the join's runs), 60 more per input for the rules' runs, and the coin set's rows.
 
@@ -85,11 +89,13 @@ pub(crate) struct Emit {
     coins_n: u64,
     pub outputs: u64,
     pub spends: u64,
+    /// Bitcoin Cash: every output of a block before its spends (see the module notes).
+    outputs_first: bool,
 }
 
 impl Emit {
-    pub(crate) fn new(tmp: &Path, c: u16, at: u32) -> Result<Emit> {
-        Ok(Emit { c, at, join: Sorter::new(tmp, &format!("join-{c}"))?, coins: Sorter::new(tmp, &format!("jcoins-{c}"))?, coins_n: 0, outputs: 0, spends: 0 })
+    pub(crate) fn new(tmp: &Path, c: u16, at: u32, outputs_first: bool) -> Result<Emit> {
+        Ok(Emit { c, at, join: Sorter::new(tmp, &format!("join-{c}"))?, coins: Sorter::new(tmp, &format!("jcoins-{c}"))?, coins_n: 0, outputs: 0, spends: 0, outputs_first })
     }
 
     /// An output that may be spent: made at height `h`, position `p` of block number `b`;
@@ -97,12 +103,16 @@ impl Emit {
     /// its transaction is a Litecoin HogEx (its outputs after the first are peg-outs).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn output(&mut self, txid: &[u8; 32], vout: u32, h: u32, b: u32, p: u32, hogex: bool, coin: &[u8]) -> Result<()> {
-        let mut v = Vec::with_capacity(5 + coin.len());
+        let mut v = Vec::with_capacity(9 + coin.len());
         v.extend_from_slice(&b.to_be_bytes());
+        // (Bitcoin Cash: the position in the value, 0 in the key.)
+        if self.outputs_first {
+            v.extend_from_slice(&p.to_be_bytes());
+        }
         v.push(hogex as u8);
         v.extend_from_slice(coin);
         self.outputs += 1;
-        self.join.push(&join_key(txid, vout, h, p, OUTPUT), &v)
+        self.join.push(&join_key(txid, vout, h, if self.outputs_first { 0 } else { p }, OUTPUT), &v)
     }
 
     /// Input `i` of the transaction at height `h`, position `p`, spending (txid, vout).
@@ -121,7 +131,10 @@ impl Emit {
     /// Step 2: the merge. `rules_from`: spends from this height on go to the rules' runs (None:
     /// no rules check wanted).
     pub(crate) fn join(self, rules_from: Option<u32>, tmp: &Path, stop: &AtomicBool, note: Note) -> Result<Joined> {
-        let Emit { c, join, mut coins, coins_n, outputs, spends, .. } = self;
+        let Emit { c, join, mut coins, coins_n, outputs, spends, outputs_first, .. } = self;
+        // An output row's value: block number | (Bitcoin Cash: position) | hogex | coin.
+        let o = if outputs_first { 4 } else { 0 };
+        let pos = move |k: &[u8], v: &[u8]| if outputs_first { be_u32(v, 4) } else { be_u32(k, 40) };
         let total = outputs + spends;
         let mut s = join.finish()?;
         let mut spent = match rules_from {
@@ -134,7 +147,7 @@ impl Emit {
         let mut keep = |cur: Option<(Vec<u8>, Vec<u8>, bool)>, out: &mut Joined| -> Result<()> {
             if let Some((k, v, false)) = cur {
                 out.coins_n += 1;
-                coins.push(&k_pos(c, be_u32(&v, 0), be_u32(&k, 40), be_u32(&k, 32)), &row_of(&v[5..]))?;
+                coins.push(&k_pos(c, be_u32(&v, 0), pos(&k, &v), be_u32(&k, 32)), &row_of(&v[5 + o..]))?;
             }
             Ok(())
         };
@@ -169,10 +182,10 @@ impl Emit {
                     *taken = true;
                     out.matched += 1;
                     if let (true, Some(sp)) = (wanted, spent.as_mut()) {
-                        let pegout = cv[4] != 0 && be_u32(ck, 32) > 0;
-                        let mut x = Vec::with_capacity(cv.len() - 4);
+                        let pegout = cv[4 + o] != 0 && be_u32(ck, 32) > 0;
+                        let mut x = Vec::with_capacity(cv.len() - 4 - o);
                         x.push(pegout as u8);
-                        x.extend_from_slice(&cv[5..]);
+                        x.extend_from_slice(&cv[5 + o..]);
                         sp.push(&spent_key(h, p, i), &x)?;
                     }
                 }

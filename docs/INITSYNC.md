@@ -106,6 +106,8 @@ no proof of stake. `chains.add` with init refuses the others with the reason (by
 | wjk | yes | 240,000 | an ARCADE network arcade's block (borrowed on node 2); explorer.wojakcoin.cash, explorer.wojakcoin2017.xyz (2026-11-29) | WojakCore 1.21.4.0 (268,000) |
 | shic | yes | 950,000 | an ARCADE network arcade's block (borrowed on node 2); explorer.shibacoinshic.org (2026-11-29) | |
 | bel | no | — | bells.quark.blue and nintondo.io agree (1,320,000 = 05f8640f…), but no arcade of ours or on the network serves Bells now (its node on node 2 is stopped) | |
+| bchtest | yes | 325,709 | Bitcoin Cash Node's newest testnet4 checkpoint (4d080a730); the same block in our own full testnet4 sync on the mini (2026-12-31) | Bitcoin Cash Node testnet4 |
+| bch | no | — | waits for a full mainnet sync of our own (below, "Bitcoin Cash") | Bitcoin Cash Node mainnet |
 
 The checkpoint is the **trust floor**. `min_chain_work` alone is weak on the small merge-mined
 chains: a big Scrypt pool makes their work cheaply, so a few sources could feed a made-up chain
@@ -141,6 +143,43 @@ and DigiByte gets no `min_chain_work`: the checkpoint is its floor. The low-work
 the best chain's header at every 1,000th height instead of every height's work (32 bytes a
 height, ~0.8 GB on DigiByte's 24.5 M); the list of blocks still to fetch is still one entry per
 height (~0.9 GB at the start of a DigiByte install).
+
+**Bitcoin Cash** (bch, bchtest; since 2026-12-31). Its blocks are in txid order after the coinbase (CTOR), so a
+transaction may spend an output made further down its own block. connect_one adds all of a block's outputs before it
+spends any input there (Bitcoin Cash Node's ConnectBlock), and every step of the build derives the coin set the same
+way: the one pass's coin set in memory (crate::initpass), the sorted join past its budget (crate::initjoin: an output
+sorts before every spend of its own block), and the older derivation in memory and on disk (`Replay`, `DiskReplay`,
+also the re-check after a copy). A coin spent twice is still refused. A token coin's locking script comes after its
+0xEF prefix: whether it can be spent (an OP_RETURN under a token is no coin) and whose address it is are read from
+that script (`db::is_unspendable_on`, `db::addr_script`), in the build, the coin imports and the address build.
+Scripts aren't run on Bitcoin Cash (`scripts: false`), in an init install as in a plain one.
+
+Tested (2026-12-31, the mini, `initlocal`, no arcade, no mesh): testnet4 into an empty file, headers from Bitcoin
+Cash Node peers (7 and 8 network groups agreed, through 325,709, the work reached) in 36-48 s, then the build to
+338,996, then the normal sync to 339,103 from a peer, compared with a full block-by-block sync of the same chain:
+
+| Blocks from | Blocks phase | Build | At 338,996 | At 339,103 |
+|---|---|---|---|---|
+| a local copy of the full sync (the 107 newest from a peer) | 18.5 s | 5.2 s, coin set in memory | 491,069 coins, 13,724,874.98258800 tBCH, the same coins copy rows (sha256d 4948edc7…) | the same coins, address coins and history (digests 0a33752a…, df0f5ca9…, 3728abfd…) |
+| Bitcoin Cash Node peers, round robin over 8 | 6 m 20 s | 7.9 s, an 8 MB coin budget: passed at block 108,348, the rest by the sorted join | the same | the same |
+
+Every block's rules checked, 0 broken. The full sync's own address rows (made by connect_one before the token-coin
+fix) held 159 address coins too many, spent token coins; built again from its blocks they equal the init install's.
+
+Making mainnet's checkpoint, once one of our own arcades (or the `sync` example) has synced Bitcoin Cash to its tip
+with 0 broken rules:
+
+1. Take the newest block of `checkpointData` in Bitcoin Cash Node's `src/chainparams.cpp` (mainnet) that is at least
+   a few thousand blocks under our tip (4d080a730: 970,892, `000000000000000000e76270e57f4ebbd2b282db46a1695984935126c0a68cd8`).
+2. Read our own sync's hash at that height, read only, on a copy (`initlocal info <copy of chain.mdbx> bch 970892`)
+   and check it is that block and on the main chain; optionally a public explorer as a third source.
+3. Set `init_checkpoint: Some((height, "hash"))` in BITCOIN_CASH_MAIN with the sources in a comment, and
+   `min_chain_work` from Bitcoin Cash Node's `chainparamsconstants.h` (MAINNET_MINIMUM_CHAIN_WORK, set already).
+4. Test it the way testnet4 was: `initlocal init <fresh> bch <copy of the synced chain.mdbx> <its tip height>` (headers
+   from Bitcoin Cash Node peers, blocks from the copy), then `initlocal info` on both: tip, coin count, total and coins
+   digest must be equal; `initlocal addrs` on the fresh one and `addrs ... redo` on the copy, the address digests too;
+   then `initlocal follow` both to one height and compare again. Run the build once more with a small coin budget
+   (`... <height> 64`, MB) so the sorted join is tried on mainnet too, whatever the default budget holds.
 
 ## Why
 

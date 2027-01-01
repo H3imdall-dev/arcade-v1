@@ -768,7 +768,7 @@ impl ChainDb {
                                     let fraw = self.tx_body(params, pb, pp, fraw)?;
                                     prev_bytes += fraw.len();
                                     let Some((out_value, out_script)) = arcade_chain::Tx::output_at(&fraw, &params.format, inp.prevout.vout).map_err(|e| arcade_store::StoreError::Other(e.to_string()))? else { continue };
-                                    let sid = script_id(out_script);
+                                    let sid = script_id(crate::db::addr_script(params, out_script));
                                     let mut sp = b.to_be_bytes().to_vec();
                                     sp.extend_from_slice(&p.to_be_bytes());
                                     sp.extend_from_slice(&(vin as u32).to_be_bytes());
@@ -777,10 +777,10 @@ impl ChainDb {
                                 }
                             }
                             for out in &tx.outputs {
-                                if crate::db::is_unspendable(out.value, &out.script_pubkey) {
+                                if crate::db::is_unspendable_on(params, out.value, &out.script_pubkey) {
                                     continue;
                                 }
-                                add(0, k_hist(c, &script_id(&out.script_pubkey), h, &t12), &hist_val(out.value, 0));
+                                add(0, k_hist(c, &script_id(crate::db::addr_script(params, &out.script_pubkey)), h, &t12), &hist_val(out.value, 0));
                             }
                         }
                         let took = t0.elapsed();
@@ -850,7 +850,7 @@ impl ChainDb {
                     let Some(coin) = crate::db::coin_at(r, params, b, p, vout)? else { continue };
                     let mut val = coin.value.to_le_bytes().to_vec();
                     val.extend_from_slice(&coin.height.to_le_bytes());
-                    out.push(record(&k_by_script(c, &script_id(&coin.script), b, p, vout), &val));
+                    out.push(record(&k_by_script(c, &script_id(crate::db::addr_script(params, &coin.script)), b, p, vout), &val));
                 }
                 Ok((rows.last().map(|(k, _)| k.clone()), out))
             })?;
@@ -1209,7 +1209,7 @@ impl ChainDb {
                                     let coin = crate::db::decode_coin(r, params, b, p, vout, v)?;
                                     let mut val = coin.value.to_le_bytes().to_vec();
                                     val.extend_from_slice(&coin.height.to_le_bytes());
-                                    out.push(record(&k_by_script(c, &script_id(&coin.script), b, p, vout), &val));
+                                    out.push(record(&k_by_script(c, &script_id(crate::db::addr_script(params, &coin.script)), b, p, vout), &val));
                                 }
                                 Ok(out)
                             })

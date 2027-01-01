@@ -94,6 +94,18 @@ pub fn is_unspendable(_value: u64, script: &[u8]) -> bool {
     script.first() == Some(&0x6a) || script.len() > MAX_SCRIPT_SIZE
 }
 
+/// [`is_unspendable`] on a chain's output: on Bitcoin Cash its locking script, after any token prefix (Bitcoin Cash
+/// Node checks the script it unwrapped).
+pub fn is_unspendable_on(params: &ChainParams, value: u64, script: &[u8]) -> bool {
+    is_unspendable(value, addr_script(params, script))
+}
+
+/// The script an output's address is read from: on Bitcoin Cash the locking script after any token prefix (a
+/// token coin is the address's coin), else all its bytes.
+pub fn addr_script<'a>(params: &ChainParams, script: &'a [u8]) -> &'a [u8] {
+    if params.format.cash { arcade_chain::cashtoken::locking(script) } else { script }
+}
+
 fn other(e: impl std::fmt::Display) -> StoreError {
     StoreError::Other(e.to_string())
 }
@@ -2495,6 +2507,11 @@ impl ChainDb {
             for (k, v) in r.scan_prefix(BY_SCRIPT, &pre)? {
                 let n = pre.len();
                 let (b, p, vout) = (be_u32(&k, n), be_u32(&k, n + 4), be_u32(&k, n + 8));
+                // Bitcoin Cash: a token coin isn't a plain coin of its address (spending it as one would sign the wrong
+                // digest, and a send that kept its tokens is still to come): left out.
+                if params.format.cash && coin_at(r, params, b, p, vout)?.is_some_and(|x| x.script.first() == Some(&arcade_chain::cashtoken::PREFIX)) {
+                    continue;
+                }
                 let raw = r.get(BLOCK_TX, &k_block_tx(c, b, p))?.ok_or(StoreError::Corrupt { table: BLOCK_TX, why: "coin's tx missing" })?;
                 let txid = row_txid(&raw, params)?;
                 out.push((
@@ -2502,6 +2519,33 @@ impl ChainDb {
                     u64::from_le_bytes(v[0..8].try_into().unwrap()),
                     u32::from_le_bytes(v[8..12].try_into().unwrap()),
                 ));
+            }
+            Ok(out)
+        })
+    }
+
+    /// Bitcoin Cash: the unspent coins of the address `script` belongs to that hold tokens (the ones
+    /// [`coins_for_script`](Self::coins_for_script) leaves out): (outpoint, value, height, the coin's script, token
+    /// prefix and all). Empty on other chains.
+    pub fn token_coins_for_script(&self, params: &ChainParams, script: &[u8]) -> Result<Vec<(OutPoint, u64, u32, Vec<u8>)>> {
+        let c = params.chain_no;
+        if !params.format.cash {
+            return Ok(Vec::new());
+        }
+        let sid = script_id(script);
+        self.store(c).read(|r| {
+            not_in_init(r, c)?;
+            let pre = k_sid(c, &sid);
+            let mut out = Vec::new();
+            for (k, _) in r.scan_prefix(BY_SCRIPT, &pre)? {
+                let n = pre.len();
+                let (b, p, vout) = (be_u32(&k, n), be_u32(&k, n + 4), be_u32(&k, n + 8));
+                let Some(coin) = coin_at(r, params, b, p, vout)? else { continue };
+                if coin.script.first() != Some(&arcade_chain::cashtoken::PREFIX) {
+                    continue;
+                }
+                let raw = r.get(BLOCK_TX, &k_block_tx(c, b, p))?.ok_or(StoreError::Corrupt { table: BLOCK_TX, why: "coin's tx missing" })?;
+                out.push((OutPoint { txid: row_txid(&raw, params)?, vout }, coin.value, coin.height, coin.script));
             }
             Ok(out)
         })
@@ -2902,7 +2946,7 @@ impl ChainDb {
                     for inp in &tx.inputs {
                         let Ok(Some((pb, pp))) = locate(r, params, &inp.prevout.txid) else { continue };
                         let Ok(Some(coin)) = coin_at(r, params, pb, pp, inp.prevout.vout) else { continue };
-                        let sid = script_id(&coin.script);
+                        let sid = script_id(addr_script(params, &coin.script));
                         let _ = r.get(BY_SCRIPT, &k_by_script(c, &sid, pb, pp, inp.prevout.vout));
                         if addresses {
                             let _ = r.get(SPENDS, &k_pos(c, pb, pp, inp.prevout.vout));
@@ -2914,7 +2958,7 @@ impl ChainDb {
                     continue;
                 }
                 for out in &tx.outputs {
-                    let sid = script_id(&out.script_pubkey);
+                    let sid = script_id(addr_script(params, &out.script_pubkey));
                     let _ = r.get(BY_SCRIPT, &k_by_script(c, &sid, 0, 0, 0));
                     let _ = r.get(SCRIPT_HIST, &k_hist(c, &sid, height, &t12));
                 }
@@ -3248,6 +3292,66 @@ fn connect_one(
     let mut spent_meta: Vec<Vec<(u32, bool, bool)>> = Vec::with_capacity(blk.txs.len());
     // The coin a coinstake (tx 1) stakes with its first input: block number, position, value, height (crate::stake).
     let mut staked: Option<(u32, u32, u64, u32)> = None;
+    // A transaction's outputs as coins (and their address rows).
+    let put_outputs = |cache: &mut Option<&mut CoinCache>, p: u32, tx: &Tx| -> Result<()> {
+        let t12 = tx.txid.t12();
+        let t_out = std::time::Instant::now();
+        // Block 0's outputs are never coins (Bitcoin-family rule).
+        if height == 0 {
+            return Ok(());
+        }
+        let coinbase = tx.is_coinbase() || tx.is_coinstake();
+        for (vout, out) in tx.outputs.iter().enumerate() {
+            if is_unspendable_on(params, out.value, &out.script_pubkey) {
+                continue;
+            }
+            let vout = vout as u32;
+            let sid = script_id(addr_script(params, &out.script_pubkey));
+            match cache.as_deref_mut() {
+                Some(cc) => cc.put_coin(k_pos(c, b, p, vout), encode_coin(out.value, height, coinbase, &out.script_pubkey)),
+                None => l.put(OUTPUTS, &k_pos(c, b, p, vout), &encode_coin(out.value, height, coinbase, &out.script_pubkey))?,
+            }
+            let mut v = out.value.to_le_bytes().to_vec();
+            v.extend_from_slice(&height.to_le_bytes());
+            match addr {
+                Addr::Off => {}
+                Addr::Log => {
+                    // No address-coin row: the build makes those from the coins still unspent
+                    // when it runs (addrbuild::coin_runs); most coins logged here are spent by then.
+                    log(crate::addrbuild::HIST, &k_hist(c, &sid, height, &t12), &crate::addrbuild::hist_val(out.value, 0))?;
+                }
+                Addr::Live => {
+                    l.put(BY_SCRIPT, &k_by_script(c, &sid, b, p, vout), &v)?;
+                    add_hist(&l, c, &sid, height, &t12, out.value, 0)?;
+                }
+            }
+        }
+        tadd(5, t_out);
+        Ok(())
+    };
+    // A transaction's id in the txid index.
+    let put_tx = |cache: &mut Option<&mut CoinCache>, p: u32, tx: &Tx| -> Result<()> {
+        let mut bp = b.to_be_bytes().to_vec();
+        bp.extend_from_slice(&p.to_be_bytes());
+        let t_ix = std::time::Instant::now();
+        match cache.as_deref_mut() {
+            Some(cc) => cc.add_tx(tx.txid.t12(), bp[..8].try_into().unwrap()),
+            None => l.dup_add(TXS, &k_txs(c, &tx.txid.t12()), &bp)?,
+        }
+        tadd(5, t_ix);
+        Ok(())
+    };
+    // Bitcoin Cash (CTOR): a transaction may come before the one whose coin it spends. Bitcoin Cash Node's
+    // ConnectBlock adds every output of the block first, then spends the inputs in block order (all blocks,
+    // those before the rule too), so the same here: a coin spent twice in the block is still caught, by
+    // the second spend finding it gone.
+    let outputs_first = params.format.cash;
+    if outputs_first {
+        for (p, tx) in blk.txs.iter().enumerate() {
+            put_tx(&mut cache, p as u32, tx)?;
+            put_outputs(&mut cache, p as u32, tx)?;
+        }
+    }
     for (p, tx) in blk.txs.iter().enumerate() {
         let mut pv = Vec::new();
         let mut meta = Vec::new();
@@ -3256,12 +3360,9 @@ fn connect_one(
         settle_mempool(w, params, tx)?;
         let mut bp = b.to_be_bytes().to_vec();
         bp.extend_from_slice(&p.to_be_bytes());
-        let t_ix = std::time::Instant::now();
-        match cache.as_deref_mut() {
-            Some(cc) => cc.add_tx(t12, bp[..8].try_into().unwrap()),
-            None => l.dup_add(TXS, &k_txs(c, &t12), &bp)?,
+        if !outputs_first {
+            put_tx(&mut cache, p, tx)?;
         }
-        tadd(5, t_ix);
 
         let t_sp = std::time::Instant::now();
         if !tx.is_coinbase() {
@@ -3298,7 +3399,8 @@ fn connect_one(
                 if p == 1 && vin == 0 {
                     staked = Some((pb, pp, coin.value, coin.height));
                 }
-                let sid = script_id(&coin.script);
+                // (Bitcoin Cash: the address of a token coin is its locking script's, as when it was made.)
+                let sid = script_id(addr_script(params, &coin.script));
                 pv.push(Prevout { value: coin.value, script: coin.script.clone() });
                 match cache.as_deref_mut() {
                     Some(cc) => cc.spend(ok.clone()),
@@ -3336,46 +3438,33 @@ fn connect_one(
         tadd(4, t_sp);
         prevouts.push(pv);
         spent_meta.push(meta);
-        let t_out = std::time::Instant::now();
-        // Block 0's outputs are never coins (Bitcoin-family rule).
-        if height == 0 {
-            continue;
+        if !outputs_first {
+            put_outputs(&mut cache, p, tx)?;
         }
-        let coinbase = tx.is_coinbase() || tx.is_coinstake();
-        for (vout, out) in tx.outputs.iter().enumerate() {
-            if is_unspendable(out.value, &out.script_pubkey) {
-                continue;
-            }
-            let vout = vout as u32;
-            let sid = script_id(&out.script_pubkey);
-            match cache.as_deref_mut() {
-                Some(cc) => cc.put_coin(k_pos(c, b, p, vout), encode_coin(out.value, height, coinbase, &out.script_pubkey)),
-                None => l.put(OUTPUTS, &k_pos(c, b, p, vout), &encode_coin(out.value, height, coinbase, &out.script_pubkey))?,
-            }
-            let mut v = out.value.to_le_bytes().to_vec();
-            v.extend_from_slice(&height.to_le_bytes());
-            match addr {
-                Addr::Off => {}
-                Addr::Log => {
-                    // No address-coin row: the build makes those from the coins still unspent
-                    // when it runs (addrbuild::coin_runs); most coins logged here are spent by then.
-                    log(crate::addrbuild::HIST, &k_hist(c, &sid, height, &t12), &crate::addrbuild::hist_val(out.value, 0))?;
-                }
-                Addr::Live => {
-                    l.put(BY_SCRIPT, &k_by_script(c, &sid, b, p, vout), &v)?;
-                    add_hist(&l, c, &sid, height, &t12, out.value, 0)?;
-                }
-            }
-        }
-        tadd(5, t_out);
     }
 
     // The chain's rules that need the spent coins (rules.rs): broken, nothing of the block is kept.
     let spent: Vec<Vec<crate::rules::Spent>> = prevouts.iter().zip(&spent_meta).map(|(pv, m)| {
         pv.iter().zip(m).map(|(p, &(h, cb, pegout))| crate::rules::Spent { value: p.value, script: &p.script, height: h, coinbase: cb, pegout }).collect()
     }).collect();
+    // Bitcoin Cash's adaptive block size limit (crate::ablastate): this block's limit from its parent's state, and its
+    // own state kept for its child through the logged writer (disconnecting the block puts the parent's back).
+    let mut abla_broken: Option<String> = None;
+    if let Some(ab) = crate::ablastate::of(params).filter(|_| height > 0) {
+        let (limit, st) = crate::ablastate::on_connect(w, params, &ab, blk, height)?;
+        if let Some(limit) = limit {
+            abla_broken = arcade_chain::abla::ChainAbla::check_size(blk.txs.len() as u64, crate::ablastate::block_size(blk), limit).err();
+        }
+        if let Some(st) = st {
+            l.put(STATE, &k_state(c, crate::ablastate::ROW), &crate::ablastate::encode(height, &hash, &st))?;
+        }
+    }
+
     // Only the rules switched on for the chain (a replay checks the rest).
     if params.value_rules.is_some_and(|v| v.enforced) || params.block_rules.is_some_and(|b| b.enforced) {
+        if let Some(why) = abla_broken.as_ref().filter(|_| params.block_rules.is_some_and(|b| b.enforced)) {
+            return Err(StoreError::InvalidBlock { block: hash.0, why: format!("height {height}: tx {}: {why}", blk.txs[0].txid) });
+        }
         let ep = crate::rules::enforced_only(params);
         let flags = crate::rules::script_flags(&ep, height, crate::rules::verify_all_scripts());
         let mtp = |h: u32| mtp_at(w, c, h).ok().flatten();
@@ -3391,6 +3480,11 @@ fn connect_one(
         let mtp = |h: u32| mtp_at(w, c, h).ok().flatten();
         let flags = crate::rules::script_flags(params, height, crate::rules::verify_all_scripts());
         let r = crate::rules::check_info(params, blk, height, &spent, flags, &mtp);
+        // The size limit is checked first, as Bitcoin Cash Node does.
+        let r = match abla_broken {
+            Some(why) => Err(crate::rules::Broken { tx: blk.txs[0].txid, why }),
+            None => r,
+        };
         let k = k_state(c, "rulewatch");
         let mut wt = w.get(STATE, &k)?.and_then(|v| crate::rules::Watch::decode(&v))
             .filter(|x| x.rev == crate::rules::RULES_REV)

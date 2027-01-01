@@ -12,6 +12,9 @@
 //! Anything else (other P2SH or P2WSH scripts, bare multisig, Taproot script paths, other hash
 //! types) is reported as not checkable rather than passed: whoever asks decides what to do with
 //! a coin it can't check. Sequences and the lock time are the transaction's own.
+//!
+//! On Bitcoin Cash every input is run whole by arcade_bchvm (Bitcoin Cash Node's script machine), so any coin, ECDSA or
+//! Schnorr, and every hash type including SIGHASH_UTXOS, is checked.
 
 use crate::legacy::{self, In, Shape};
 use crate::tx::Utxo;
@@ -110,8 +113,9 @@ pub(crate) fn shape(p: &ChainParams, tx: &Tx) -> Shape {
     }
 }
 
-/// A legacy (non-SegWit) signature by `pubkey` for input `i`, over `code`.
-fn legacy_sig(p: &ChainParams, tx: &Tx, i: usize, code: &[u8], sig: &[u8], pubkey: &[u8]) -> Result<(), Refused> {
+/// A legacy (non-SegWit) signature by `pubkey` for input `i`, over `code`. (Not on Bitcoin Cash: [`input`] runs its
+/// scripts whole there.)
+fn legacy_sig(p: &ChainParams, tx: &Tx, i: usize, _value: u64, code: &[u8], sig: &[u8], pubkey: &[u8]) -> Result<(), Refused> {
     let Some(&ht) = sig.last() else { return bad("empty signature") };
     let d = match legacy::sighash(&shape(p, tx), i, code, ht as u32) {
         Ok(d) => d,
@@ -157,6 +161,11 @@ fn refereed_keys(r: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
 
 /// BIP143 signature hash of input `i`, spending `value` with script code `code`.
 pub(crate) fn bip143(tx: &Tx, i: usize, code: &[u8], value: u64, ht: u32) -> [u8; 32] {
+    bip143_token(tx, i, &[], code, value, ht)
+}
+
+/// [`bip143`] for a Bitcoin Cash coin holding tokens: its token prefix (0xEF and the data) before the script code.
+pub(crate) fn bip143_token(tx: &Tx, i: usize, token: &[u8], code: &[u8], value: u64, ht: u32) -> [u8; 32] {
     let base = ht & 0x1f;
     let acp = ht & 0x80 != 0;
     let (single, none) = (base == 3, base == 2);
@@ -205,6 +214,7 @@ pub(crate) fn bip143(tx: &Tx, i: usize, code: &[u8], value: u64, ht: u32) -> [u8
     pre.extend_from_slice(&seqs);
     pre.extend_from_slice(&x.prevout.txid.0);
     pre.extend_from_slice(&x.prevout.vout.to_le_bytes());
+    pre.extend_from_slice(token);
     write_varint(&mut pre, code.len() as u64);
     pre.extend_from_slice(code);
     pre.extend_from_slice(&value.to_le_bytes());
@@ -299,6 +309,9 @@ pub fn input(p: &ChainParams, tx: &Tx, spent: &[Utxo], i: usize) -> Result<(), R
     if spent.len() != tx.inputs.len() {
         return bad("the coins don't match the inputs");
     }
+    if p.format.cash {
+        return cash_input(p, tx, spent, i);
+    }
     let s = &coin.script;
     let segwit_spend = p2wpkh_hash(s).is_some() || p2wsh_hash(s).is_some() || p2tr_key(s).is_some();
     if !x.witness.is_empty() && !segwit_spend && p2sh_hash(s).is_none() {
@@ -309,11 +322,11 @@ pub fn input(p: &ChainParams, tx: &Tx, spent: &[Utxo], i: usize) -> Result<(), R
         if hash160(pushes[1]) != h {
             return bad("the key is not the coin's");
         }
-        return legacy_sig(p, tx, i, s, pushes[0], pushes[1]);
+        return legacy_sig(p, tx, i, coin.value, s, pushes[0], pushes[1]);
     }
     if let Some(k) = p2pk_key(s) {
         let Some(pushes) = data_pushes(&x.script_sig).filter(|v| v.len() == 1) else { return bad("a key coin's scriptSig is one signature") };
-        return legacy_sig(p, tx, i, s, pushes[0], k);
+        return legacy_sig(p, tx, i, coin.value, s, pushes[0], k);
     }
     if !p.format.segwit && (segwit_spend || !x.witness.is_empty()) {
         return unknown("SegWit coin on a chain without SegWit");
@@ -384,15 +397,15 @@ pub fn input(p: &ChainParams, tx: &Tx, spent: &[Utxo], i: usize) -> Result<(), R
         if let Some((pool, referee, creator)) = refereed_keys(redeem) {
             return match &o[..] {
                 [Op::Push(rs), Op::Push(ps), Op::Code(0x51) | Op::Push([1]), Op::Push(_)] => {
-                    legacy_sig(p, tx, i, redeem, ps, pool)?;
-                    legacy_sig(p, tx, i, redeem, rs, referee)
+                    legacy_sig(p, tx, i, coin.value, redeem, ps, pool)?;
+                    legacy_sig(p, tx, i, coin.value, redeem, rs, referee)
                 }
-                [Op::Push(cs), Op::Push([]), Op::Push(_)] => legacy_sig(p, tx, i, redeem, cs, creator),
+                [Op::Push(cs), Op::Push([]), Op::Push(_)] => legacy_sig(p, tx, i, coin.value, redeem, cs, creator),
                 _ => bad("not a spend of the pool's script"),
             };
         }
         if let Some(lock) = crate::htlc::Htlc::parse(redeem) {
-            return htlc_spend(p, tx, i, &lock, redeem, &o);
+            return htlc_spend(p, tx, i, coin.value, &lock, redeem, &o);
         }
         if let Some((m, keys)) = crate::multisig::parse(redeem) {
             let mut pushed = Vec::with_capacity(o.len());
@@ -401,30 +414,43 @@ pub fn input(p: &ChainParams, tx: &Tx, spent: &[Utxo], i: usize) -> Result<(), R
                 pushed.push(*d);
             }
             let Some((dummy, sigs)) = pushed.split_first() else { return bad("a multisig spend has its extra item and signatures") };
-            return multisig_sigs(m, &keys, dummy, sigs, |sig, key| legacy_sig(p, tx, i, redeem, sig, key));
+            return multisig_sigs(m, &keys, dummy, sigs, |sig, key| legacy_sig(p, tx, i, coin.value, redeem, sig, key));
         }
         return unknown("a P2SH script other than wrapped SegWit, multisig or a prize pool");
     }
     unknown("a kind of coin other than P2PKH, P2PK, P2WPKH, P2SH-P2WPKH, multisig in P2SH or P2WSH, or Taproot")
 }
 
+/// [`input`] on a Bitcoin Cash network: its scripts run whole by arcade_bchvm, as Bitcoin Cash Node runs them for the
+/// next block (every upgrade on): any kind of coin, ECDSA or Schnorr, every hash type (SIGHASH_UTXOS too), token
+/// coins with their prefix in the digest. Whether a lock time has passed is the chain's to say, not checked here.
+fn cash_input(p: &ChainParams, tx: &Tx, spent: &[Utxo], i: usize) -> Result<(), Refused> {
+    let Some(h) = arcade_bchvm::flags::heights(p.key) else { return unknown("this Bitcoin Cash network's upgrades aren't known here") };
+    let coins: Vec<arcade_bchvm::Coin> = spent.iter().map(|u| arcade_bchvm::Coin { value: u.value, script: &u.script }).collect();
+    let ctx = arcade_bchvm::TxContext::new(tx, &coins);
+    match arcade_bchvm::verify_input(&ctx, i, arcade_bchvm::flags::block_flags(&h, u32::MAX)) {
+        Ok(_) => Ok(()),
+        Err(e) => bad(&format!("its script fails ({e})")),
+    }
+}
+
 /// A spend of a swap's hash-and-time lock (htlc.rs): the claimer's signature and the secret, or the refunder's
 /// signature with the lock's time come as the transaction's own lock time says it (whether that time is past is the
 /// chain's to say, not checked here).
-fn htlc_spend(p: &ChainParams, tx: &Tx, i: usize, lock: &crate::htlc::Htlc, redeem: &[u8], o: &[Op<'_>]) -> Result<(), Refused> {
+fn htlc_spend(p: &ChainParams, tx: &Tx, i: usize, value: u64, lock: &crate::htlc::Htlc, redeem: &[u8], o: &[Op<'_>]) -> Result<(), Refused> {
     match o {
         [Op::Push(sig), Op::Push(secret), Op::Code(0x51) | Op::Push([1]), Op::Push(_)] => {
             if (lock.sized && secret.len() != 32) || crate::htlc::hash_of(secret) != lock.hash {
                 return bad("not the lock's secret");
             }
-            legacy_sig(p, tx, i, redeem, sig, &lock.claimer)
+            legacy_sig(p, tx, i, value, redeem, sig, &lock.claimer)
         }
         [Op::Push(sig), Op::Push([]), Op::Push(_)] => {
             let by_time = |t: u32| t >= 500_000_000;
             if tx.inputs[i].sequence == u32::MAX || by_time(tx.lock_time) != by_time(lock.time) || tx.lock_time < lock.time {
                 return bad("a refund before the lock's time");
             }
-            legacy_sig(p, tx, i, redeem, sig, &lock.refunder)
+            legacy_sig(p, tx, i, value, redeem, sig, &lock.refunder)
         }
         _ => unknown("another form of a hash-and-time lock's spend"),
     }
@@ -459,6 +485,90 @@ mod tests {
     use arcade_chain::params::{DIGIBYTE_MAIN, PEPECOIN_TEST};
     use arcade_chain::{Hash256, OutPoint};
     use secp256k1::SecretKey;
+
+    /// Bitcoin Cash Node's sighash.json (its SIGHASH_FORKID rows): the digest for each transaction, script code, input
+    /// and hash type, with the coin's value 0 as its test uses.
+    #[test]
+    fn bitcoin_cash_node_forkid_sighash_vectors() {
+        let v: serde_json::Value = serde_json::from_str(include_str!("../../arcade-bchvm/testdata/bchn/sighash.json")).unwrap();
+        let rows: Vec<_> = v.as_array().unwrap()[1..].iter().filter(|r| r[3].as_i64().unwrap() as i32 as u32 & 0x40 != 0).collect();
+        assert_eq!(rows.len(), 494);
+        for r in rows {
+            let tx = Tx::parse_with(&hex::decode(r[0].as_str().unwrap()).unwrap(), &arcade_chain::Format::BITCOIN_CASH).unwrap();
+            let code = hex::decode(r[1].as_str().unwrap()).unwrap();
+            let (i, ht) = (r[2].as_u64().unwrap() as usize, r[3].as_i64().unwrap() as i32 as u32);
+            let mut d = bip143(&tx, i, &code, 0, ht);
+            d.reverse();
+            assert_eq!(hex::encode(d), r[4].as_str().unwrap(), "{r}");
+        }
+    }
+
+    /// A Bitcoin Cash send: signed with SIGHASH_ALL | SIGHASH_FORKID, checked by the same rule, refused without it.
+    #[test]
+    fn bitcoin_cash_key_hash_coins_sign_with_forkid() {
+        let p = &arcade_chain::params::BITCOIN_CASH_TEST;
+        let k = key(3);
+        let pk = secp256k1::PublicKey::from_secret_key(secp256k1::SECP256K1, &k);
+        let mine = vec![coin(1, 50_000, arcade_ledger::address::p2pkh_script(&arcade_ledger::address::hash160(&pk.serialize()))), coin(2, 20_000, arcade_ledger::address::p2pkh_script(&arcade_ledger::address::hash160(&pk.serialize())))];
+        let outs = vec![TxOutSpec { value: 60_000, script: vec![0x76, 0xa9, 0x14, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 0x88, 0xac] }];
+        for t in [crate::tx::sign_p2pkh(p, &mine, &outs, &k, 0), sign_keyhash(p, 1, &mine, &outs, &k, 0).unwrap()] {
+            assert!(t.inputs.iter().all(|x| arcade_ledger::script::pushes(&x.script_sig)[0].last() == Some(&0x41)));
+            assert!(all(p, &t, &mine).is_ok());
+            assert!((0..2).all(|i| crate::tx::verify_p2pkh_input(p, &t, &mine, i)));
+            // The same coins of another value: the digest covers it.
+            let mut other = mine.clone();
+            other[0].value += 1;
+            assert!(all(p, &t, &other).is_err());
+        }
+        // A legacy-signed transaction isn't Bitcoin Cash's.
+        let legacy = crate::tx::sign_p2pkh(&PEPECOIN_TEST, &mine, &outs, &k, 0);
+        assert!(all(p, &legacy, &mine).is_err());
+    }
+
+    /// Bitcoin Cash's Schnorr signatures (64 bytes and the hash type) and SIGHASH_UTXOS (the hash of every coin spent):
+    /// checked by Bitcoin Cash's own script machine, no longer "can't be checked".
+    #[test]
+    fn bitcoin_cash_schnorr_and_sighash_utxos_check() {
+        use arcade_bchvm::{sig, sighash, Coin, TxContext};
+        let p = &arcade_chain::params::BITCOIN_CASH_TEST;
+        let k = key(5);
+        let pk = secp256k1::PublicKey::from_secret_key(secp256k1::SECP256K1, &k).serialize();
+        let script = arcade_ledger::address::p2pkh_script(&arcade_ledger::address::hash160(&pk));
+        let mine = vec![coin(1, 50_000, script.clone()), coin(2, 20_000, script.clone())];
+        let shape = Shape {
+            version: 2,
+            time: None,
+            prefix: None,
+            inputs: mine.iter().map(|u| In { prevout: u.outpoint, sequence: u32::MAX }).collect(),
+            outputs: vec![(65_000, script.clone())],
+            lock_time: 0,
+        };
+        let unsigned = Tx::parse_with(&legacy::serialize(&shape, &[]), &p.format).unwrap();
+        for (ht, schnorr) in [(0x41u32, true), (0x61, true), (0x61, false)] {
+            let coins: Vec<Coin> = mine.iter().map(|u| Coin { value: u.value, script: &u.script }).collect();
+            let ctx = TxContext::new(&unsigned, &coins);
+            let flags = arcade_bchvm::flags::SCRIPT_ENABLE_SIGHASH_FORKID | arcade_bchvm::flags::SCRIPT_ENABLE_TOKENS;
+            let sigs: Vec<Vec<u8>> = (0..2).map(|i| {
+                let (d, _) = sighash::signature_hash(&script, &ctx, i, sig::SigHashType(ht), flags);
+                let mut s = if schnorr { sig::sign_schnorr(&k, &d).to_vec() } else { legacy::sign(&k, &d, ht)[..].split_last().unwrap().1.to_vec() };
+                s.push(ht as u8);
+                let mut ss = Vec::new();
+                crate::tx::push(&mut ss, &s);
+                crate::tx::push(&mut ss, &pk);
+                ss
+            }).collect();
+            let tx = Tx::parse_with(&legacy::serialize(&shape, &sigs), &p.format).unwrap();
+            if schnorr {
+                assert_eq!(arcade_ledger::script::pushes(&tx.inputs[0].script_sig)[0].len(), 65);
+            }
+            assert!(all(p, &tx, &mine).is_ok(), "{ht:#x} {schnorr}");
+            // Another value for coin 1: input 0 signed for it under SIGHASH_UTXOS too, not otherwise.
+            let mut other = mine.clone();
+            other[1].value += 1;
+            assert!(input(p, &tx, &other, 1).is_err());
+            assert_eq!(input(p, &tx, &other, 0).is_ok(), ht & 0x20 == 0, "{ht:#x}");
+        }
+    }
 
     fn key(n: u8) -> SecretKey {
         SecretKey::from_slice(&[n; 32]).unwrap()

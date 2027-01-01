@@ -1216,6 +1216,9 @@ function drawPane(ch) {
       // Nothing read, and the address not known (a lender not answering, an index still being built): not "no activity".
       : v.known === false ? h("div", { class: "x-empty" }, h("span", { class: "bal-unknown" }, "Activity not known yet"), h("span", { class: "bal-why" }, balWhy(v, ch.name)))
       : h("div", { class: "x-empty" }, v.history ? "No activity yet." : "Activity needs the “Addresses and balances” index for this chain (Chains & Coins)."));
+  } else if (W.tab === "tokens" && (ch.key === "bch" || ch.key === "bchtest")) {
+    // Bitcoin Cash: CashTokens, read from this wallet's own coins (cashtokens.balances) and sent from here.
+    drawCashTokens(ch, w, pane);
   } else if (W.tab === "tokens") {
     // Dogecoin: DRC-20 | Dunes (docs/DUNES.md), the choice kept while the app runs.
     const subs = ch.key === "doge";
@@ -1401,6 +1404,78 @@ function ordLag(v) {
   if (!v || v.ord_tip == null) return null;
   const to = v.ord_indexed_to || 0, tip = v.ord_tip;
   return tip - to > 6 ? { to, tip } : null;
+}
+
+/* CashTokens (Bitcoin Cash) in the Wallet's Tokens tab: what this wallet holds per category (fungible amount and
+ * NFTs), the token-aware address to be paid at, and a send: built and checked with send false (cashtokens.send: the
+ * chain's token rules, the signatures, nothing burned), shown, then sent from the confirm step. From address 0. */
+async function drawCashTokens(ch, w, pane) {
+  if (!(w && w.own && w.index === 0)) {
+    pane.replaceChildren(h("div", { class: "x-empty" }, "CashTokens are read and sent from this wallet's first address (address 0)."));
+    return;
+  }
+  pane.replaceChildren(h("div", { class: "x-empty" }, "Reading CashTokens…"));
+  let b;
+  try { b = await api("cashtokens.balances", { chain: ch.key }); } catch (e) { pane.replaceChildren(h("div", { class: "x-empty bad" }, e.message)); return; }
+  const recv = b.token_address ? h("div", { class: "wl-row" }, h("span", { class: "ic in" }, "↓"),
+    h("div", { class: "mid" }, h("div", {}, "Receive tokens at"), h("div", { class: "s mono" }, b.token_address)),
+    h("button", { class: "small", onclick: (e) => copyText(b.token_address, e.target) }, "Copy")) : "";
+  const msg = h("p", { class: "msg" });
+  const cat = h("select", { "aria-label": "Token category" }, ...b.tokens.map((t) => h("option", { value: t.category }, `${t.category.slice(0, 10)}…${t.category.slice(-6)}${t.amount !== "0" ? ` · ${units(t.amount, 0)} FT` : ""}${t.nfts.length ? ` · ${t.nfts.length} NFT` : ""}`)));
+  const kind = h("select", { "aria-label": "What to send" }, h("option", { value: "ft" }, "Fungible tokens"), h("option", { value: "nft" }, "An NFT"));
+  const nft = h("select", { "aria-label": "Which NFT" });
+  const to = h("input", { type: "text", placeholder: "to: a token address (z…), any CashAddr or @tag", "aria-label": "Send to" });
+  const amt = h("input", { type: "text", inputmode: "numeric", placeholder: "amount (whole tokens)", "aria-label": "Amount" });
+  const fillNft = () => {
+    const t = b.tokens.find((x) => x.category === cat.value);
+    nft.replaceChildren(...((t && t.nfts) || []).map((n) => h("option", { value: n.coin }, `${n.capability}${n.commitment ? " · " + n.commitment.slice(0, 16) + (n.commitment.length > 16 ? "…" : "") : " · no commitment"}`)));
+    const isNft = kind.value === "nft";
+    nft.hidden = !isNft; amt.hidden = isNft;
+  };
+  cat.onchange = fillNft; kind.onchange = fillNft;
+  let pending = null;
+  const sendBtn = h("button", { class: "primary", hidden: true }, "Send");
+  const args = () => {
+    const a = { chain: ch.key, category_id: cat.value, to: to.value.trim() };
+    if (kind.value === "nft") {
+      const t = b.tokens.find((x) => x.category === cat.value);
+      const n = ((t && t.nfts) || []).find((x) => x.coin === nft.value);
+      if (!n) throw new Error("pick an NFT");
+      a.commitment = n.commitment; a.nft_coin = n.coin;
+    } else a.amount = amt.value.trim();
+    return a;
+  };
+  const review = h("button", {}, "Review");
+  review.onclick = async () => {
+    msg.textContent = ""; msg.className = "msg"; sendBtn.hidden = true; pending = null;
+    try {
+      const a = args();
+      const r = await api("cashtokens.send", { ...a, send: false });
+      const gives = r.outputs.filter((o) => o.token).map((o) => `${o.token.amount !== "0" ? units(o.token.amount, 0) + " FT" : ""}${o.token.nft ? " NFT " + o.token.nft.capability : ""} to ${shortAddr(o.address)}`);
+      msg.textContent = `${gives.join(" · ")} · fee ${coins(r.fee, ch.key)} · ${r.size} bytes${r.change_ft !== "0" ? ` · ${units(r.change_ft, 0)} FT back to you` : ""}${r.change_nfts ? ` · ${r.change_nfts} NFT back to you` : ""}${(r.cautions || []).length ? " · " + r.cautions.join("; ") : ""}`;
+      pending = { ...a, client_ref: `ui-ctok-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}` };
+      sendBtn.hidden = false;
+    } catch (e) { msg.textContent = e.message; msg.className = "msg bad"; }
+  };
+  sendBtn.onclick = async () => {
+    if (!pending) return;
+    sendBtn.disabled = true;
+    try {
+      const r = await api("cashtokens.send", { ...pending, send: true });
+      msg.textContent = `Sent: ${r.txid}`; msg.className = "msg ok"; sendBtn.hidden = true; pending = null;
+    } catch (e) { msg.textContent = e.message; msg.className = "msg bad"; }
+    sendBtn.disabled = false;
+  };
+  const rows = b.tokens.map((t) => h("div", { class: "wl-row click", onclick: () => openExplorer("ctok", t.category) },
+    h("span", { class: "ic" }, t.nfts.length && t.amount === "0" ? "◆" : "T"),
+    h("div", { class: "mid" }, h("div", { class: "mono" }, `${t.category.slice(0, 14)}…${t.category.slice(-8)}`),
+      h("div", { class: "s" }, [t.nfts.length ? `${t.nfts.length} NFT${t.nfts.length === 1 ? "" : "s"} (${[...new Set(t.nfts.map((n) => n.capability))].join(", ")})` : "", `on ${num(t.coins)} coin${t.coins === 1 ? "" : "s"}`, t.ft_minted ? `supply ${units(t.ft_minted, 0)}` : ""].filter(Boolean).join(" · "))),
+    h("span", { class: "amt" }, t.amount !== "0" ? units(t.amount, 0) : "")));
+  const form = b.tokens.length ? h("div", { class: "wl-rows" }, h("h3", {}, "Send CashTokens"), h("div", { class: "row" }, cat, kind, nft, amt), h("div", { class: "row" }, to, review, sendBtn), msg,
+    h("p", { class: "note" }, "Tokens not sent come back to this wallet; the fee is paid in plain BCH. Nothing is burned. Scripts aren't checked on Bitcoin Cash yet, so the arcade checks the token rules and its own signatures, not every script.")) : "";
+  pane.replaceChildren(recv && h("div", { class: "wl-rows" }, recv),
+    rows.length ? h("div", { class: "wl-rows" }, rows) : h("div", { class: "x-empty" }, "No CashTokens in this wallet."), form);
+  fillNft();
 }
 
 function copyText(text, btn) {

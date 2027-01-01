@@ -2733,3 +2733,97 @@ fn addr_coins_timing() {
         eprintln!("fast {fast}: step 4 median {med:.2} s, {:.0} rows/s (runs {s:?}); {} address coins kept", v[0].2 as f64 / med, tables[fast].0);
     }
 }
+
+/// Bitcoin Cash (CTOR): a block's transactions are in txid order, so one may spend a coin made further down the
+/// same block. Its outputs all go in before any input is spent; on other chains the same block is refused.
+#[test]
+fn a_bitcoin_cash_block_may_spend_a_coin_made_after_it() {
+    let f = fixture();
+    let cash: &'static ChainParams = {
+        let mut p = f.p.clone();
+        p.format = arcade_chain::Format::BITCOIN_CASH;
+        Box::leak(Box::new(p))
+    };
+    let cb1 = tx(&[], &[(5000, p2pkh(1))], 1);
+    let b1 = block(f.g.hash(), vec![cb1.clone()], 2);
+    let parent = tx(&[(cb1.txid, 0)], &[(4000, p2pkh(2))], 0);
+    let child = tx(&[(parent.txid, 0)], &[(3000, p2pkh(3))], 0);
+    let b2 = block(b1.hash(), vec![tx(&[], &[(5000, p2pkh(4))], 2), child.clone(), parent.clone()], 3);
+    // Not on a chain that keeps the spending order.
+    assert!(f.db.connect_blocks(f.p, &[b1.clone(), b2.clone()]).is_err());
+    let tip = f.db.connect_blocks(cash, &[b1.clone(), b2.clone()]).unwrap();
+    assert_eq!(tip.height, 2);
+    assert!(f.db.coin(cash, &OutPoint { txid: parent.txid, vout: 0 }).unwrap().is_none(), "the child spent it");
+    assert!(f.db.coin(cash, &OutPoint { txid: child.txid, vout: 0 }).unwrap().is_some());
+    assert_eq!(f.db.balance_for_script(cash.chain_no, &p2pkh(3)).unwrap(), 3000);
+    assert_eq!(f.db.balance_for_script(cash.chain_no, &p2pkh(2)).unwrap(), 0);
+    let (_, p, _) = f.db.spender(cash, &OutPoint { txid: parent.txid, vout: 0 }).unwrap().unwrap();
+    assert_eq!(p, 1, "spent by the block's second transaction, which comes before it");
+    // A coin spent twice in one block is still refused, whichever comes first.
+    let cb3 = tx(&[], &[(5000, p2pkh(5))], 3);
+    let a = tx(&[(child.txid, 0)], &[(1000, p2pkh(6))], 0);
+    let b = tx(&[(child.txid, 0)], &[(2000, p2pkh(6))], 0);
+    let b3 = block(b2.hash(), vec![cb3, a, b], 4);
+    assert!(f.db.connect_blocks(cash, &[b3]).is_err());
+    // Disconnecting puts everything back.
+    let before = dump(&f.db);
+    let cb4 = tx(&[], &[(5000, p2pkh(7))], 4);
+    let late = tx(&[(cb4.txid, 0)], &[(100, p2pkh(8))], 0);
+    let b4 = block(b2.hash(), vec![cb4, late], 5);
+    f.db.connect_blocks(cash, &[b4]).unwrap();
+    f.db.disconnect_tip(cash.chain_no).unwrap();
+    // (The block-number counter isn't wound back: a disconnected block's body is kept.)
+    let no_counter = |d: Vec<(String, Vec<(Vec<u8>, Vec<u8>)>)>| -> Vec<_> {
+        d.into_iter().map(|(t, rows)| (t, rows.into_iter().filter(|(k, _)| !k.ends_with(b"next_b")).collect::<Vec<_>>())).collect()
+    };
+    assert_eq!(no_counter(dump(&f.db)), no_counter(before));
+}
+
+/// A token coin is its address's coin: the address index reads the locking script after the token prefix.
+#[test]
+fn a_bitcoin_cash_token_coin_counts_for_its_address() {
+    let f = fixture();
+    let cash: &'static ChainParams = {
+        let mut p = f.p.clone();
+        p.format = arcade_chain::Format::BITCOIN_CASH;
+        Box::leak(Box::new(p))
+    };
+    let t = arcade_chain::cashtoken::Token { category: [9; 32], bitfield: 0x10, commitment: vec![], amount: 77 };
+    let cb1 = tx(&[], &[(5000, arcade_chain::cashtoken::wrap(&t, &p2pkh(1))), (0, arcade_chain::cashtoken::wrap(&t, &[0x6a]))], 1);
+    let b1 = block(f.g.hash(), vec![cb1.clone()], 2);
+    f.db.connect_blocks(cash, &[b1]).unwrap();
+    assert_eq!(f.db.balance_for_script(cash.chain_no, &p2pkh(1)).unwrap(), 5000);
+    // Its OP_RETURN locking script makes the second unspendable (no coin), token prefix or not.
+    assert!(f.db.coin(cash, &OutPoint { txid: cb1.txid, vout: 1 }).unwrap().is_none());
+    let coin = f.db.coin(cash, &OutPoint { txid: cb1.txid, vout: 0 }).unwrap().unwrap();
+    assert_eq!(arcade_chain::cashtoken::token(&coin.script), Some(t));
+    // Not listed among the address's coins to spend.
+    assert!(f.db.coins_for_script(cash, &p2pkh(1)).unwrap().is_empty());
+}
+
+/// Spending a token coin takes it off its address (the row made under the locking script is the one removed) and
+/// puts the spend in that address's history.
+#[test]
+fn spending_a_bitcoin_cash_token_coin_takes_it_off_its_address() {
+    let f = fixture();
+    let cash: &'static ChainParams = {
+        let mut p = f.p.clone();
+        p.format = arcade_chain::Format::BITCOIN_CASH;
+        Box::leak(Box::new(p))
+    };
+    let t = arcade_chain::cashtoken::Token { category: [9; 32], bitfield: 0x10, commitment: vec![], amount: 77 };
+    let cb1 = tx(&[], &[(5000, arcade_chain::cashtoken::wrap(&t, &p2pkh(1)))], 1);
+    let b1 = block(f.g.hash(), vec![cb1.clone()], 2);
+    let send = tx(&[(cb1.txid, 0)], &[(4000, p2pkh(2))], 0);
+    let b2 = block(b1.hash(), vec![tx(&[], &[(5000, p2pkh(3))], 2), send], 3);
+    f.db.connect_blocks(cash, &[b1, b2]).unwrap();
+    let c = cash.chain_no;
+    assert_eq!(f.db.balance_for_script(c, &p2pkh(1)).unwrap(), 0);
+    let sid = crate::schema::script_id(&p2pkh(1));
+    assert!(!f.db.scan_all(BY_SCRIPT).unwrap().iter().any(|(k, _)| k[2..2 + sid.len()] == sid[..]), "no address coin left");
+    let hist = f.db.history_for_script(c, &p2pkh(1)).unwrap();
+    let mut moves: Vec<(u64, u64)> = hist.iter().map(|x| (x.2, x.3)).collect();
+    moves.sort();
+    assert_eq!(moves, vec![(0, 5000), (5000, 0)], "made and spent: {hist:?}");
+    assert_eq!(f.db.balance_for_script(c, &p2pkh(2)).unwrap(), 4000);
+}

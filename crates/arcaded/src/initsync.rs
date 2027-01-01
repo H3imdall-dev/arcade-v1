@@ -1419,6 +1419,12 @@ mod tests {
         }
         // Bells: two explorers agree, but no chain data of ours: still refused.
         assert!(check(&BELLSCOIN_MAIN, "full").unwrap_err().contains("no init checkpoint"));
+        // Bitcoin Cash testnet4: Bitcoin Cash Node's newest checkpoint, the same block in our own sync (2026-12-31);
+        // mainnet waits for a sync of ours.
+        use arcade_chain::params::{BITCOIN_CASH_MAIN, BITCOIN_CASH_TEST};
+        assert!(check(&BITCOIN_CASH_TEST, "full").is_ok());
+        assert!(BITCOIN_CASH_TEST.checkpoints.contains(&BITCOIN_CASH_TEST.init_checkpoint.unwrap()));
+        assert!(check(&BITCOIN_CASH_MAIN, "full").unwrap_err().contains("no init checkpoint"));
         // Every chain init allows has a checkpoint, and a minimum chain work that parses where set.
         for p in ALL_CHAINS.iter().filter(|p| check(p, "full").is_ok()) {
             assert!(p.init_floor().is_some(), "{}", p.key);

@@ -284,6 +284,9 @@ cmds! {
     "dunes.mint" Local "dune, per_wallet?, to?, chain?, send?, client_ref?" "Mint a dune (Dogecoin): per_wallet mints (default 1) to each address in to (a list; default this wallet), as many as the dune's mints left allow. One mint goes as one transaction; several as a split transaction (one coin per mint) and, once a block holds it, all the mints at once. Shown with its cost; started with send: true (dunes.jobs follows it).";
     "dunes.job_stop" Wallet "id" "Stop a dune mint job (Dogecoin): its mints not sent yet are left out and their coins are the wallet's again; mints already out finish.";
     "dunes.jobs" Read "chain?" "This wallet's dune etchings and mint jobs, newest first: sent, in blocks, mints left out (the dune's mints ran out), and the dune an etching made.";
+    "cashtokens.balances" Read "chain?" "This wallet's CashTokens (Bitcoin Cash: bch, bchtest; default bchtest), from the chain's own coins: per category its fungible amount, its NFTs (coin, capability none, mutable or minting, commitment hex) and coins; with the cashtokens index, the category's minted supply and genesis block. address: the wallet's plain CashAddr; token_address: the token-aware one (z… / type 2) to give for tokens (both pay the same coins).";
+    "cashtokens.send" Local "category_id, to?, amount? | commitment?, nft_coin?, recipients?, allow_burn?, chain?, send?, client_ref?" "Send CashTokens of one category (Bitcoin Cash) from this wallet: to and amount (whole fungible tokens), or to and commitment (hex, empty for none; nft_coin txid:vout picks the coin) for an NFT, or recipients: [{to, amount | commitment, nft_coin?}] (at most 20). The category's coins go first, each recipient gets an output of its own (dust per Bitcoin Cash Node, token prefix included), every token not sent comes back to this wallet (fungible change on one output, each NFT on its own); plain BCH coins pay the fee. Nothing is burned: to: \"burn\" destroys its tokens and is taken only with allow_burn: true. Checked before signing by the chain's token rules, the signature check (the FORKID digest with each token coin's prefix) and that it burns nothing else. cautions: a recipient address that isn't token-aware. send: true broadcasts, otherwise it is built and shown with its fee.";
+    "cashtokens.genesis" Local "amount?, capability?, commitment?, chain?, send?, client_ref?" "Make a new CashTokens category (Bitcoin Cash) from this wallet: amount fungible tokens (the whole supply: no more can be made later) and, with capability (none, mutable or minting) and commitment (hex), one NFT, together on one output to this wallet. Its first input is a plain coin of this wallet at output 0 of its transaction: the category is that txid (none: send yourself a little BCH first). send: true broadcasts, otherwise it is built and shown with its fee and category_id.";
     "token20.sends" Read "" "This wallet's PRC-20 / DRC-20 send jobs and where each stands.";
     "arc.cache" Admin "mb?, clear?" "The viewer cache of ARCADE blobs: its size limit (MB), what it holds, or clear it.";
     "ledger.announce" Wallet "client_ref?" "Publish this wallet's profile (messaging key under its @tag) on the ARCADE chain.";
@@ -370,6 +373,11 @@ cmds! {
     "explorer.dune" Public "chain?, id | name" "One dune: its entry, mint terms (open or closed and why), holders count, and the inscription that etched it when the ord index is kept.";
     "explorer.dune_holders" Public "chain?, id, offset?, n?" "The coins holding a dune, with their owners and amounts (n: 25, at most 500).";
     "explorer.dune_events" Public "chain?, id, offset?, n?" "A dune's activity, newest first: etch, mint, transfer and burn, with amounts, heights and txids.";
+    "explorer.cashtokens" Public "chain?, q?, offset?, n?" "CashTokens categories (Bitcoin Cash, the cashtokens index), newest first, a page at a time (n: 25, at most 100): category id, genesis tx and block, fungible supply minted, circulating and burned, NFTs (minting, mutable, immutable), coins, holders, transactions. q: one category by its id. Also the index's counts: token outputs read, unspendable ones, commitments over 40 bytes.";
+    "explorer.cashtoken" Public "chain?, category_id" "One CashTokens category (Bitcoin Cash): its figures as explorer.cashtokens lists them, with its genesis time.";
+    "explorer.cashtoken_holders" Public "chain?, category_id, offset?, n?" "The addresses holding a CashTokens category, each with its fungible amount, NFTs and coins (n: 25, at most 500).";
+    "explorer.cashtoken_nfts" Public "chain?, category_id, offset?, n?" "A CashTokens category's unspent NFTs: coin, capability (none, mutable, minting), commitment hex, the fungible amount on the same coin, holder (n: 25, at most 500).";
+    "explorer.cashtoken_activity" Public "chain?, category_id, offset?, n?" "A CashTokens category's transactions, newest first: genesis, send, mint (an NFT made by a minting one) and burn, with heights and txids (n: 25, at most 200).";
     "explorer.collections" Public "chain?, q?, sort?, status?, source?, offset?, n?" "A page of a chain's collections, on-chain (kind registry) and Nintondo's known ones (kind known; id = slug): sort newest, oldest, name, size or holders; status active or all; source all, registry or known; n at most 60. Sub 1K first.";
     "explorer.collection" Public "chain?, id | slug, offset?, n?" "One collection (a root inscription id, sub1k, or a known collection's slug) and a page of its items by number (n: 48, at most 96). A known one not held yet is asked for and answers loading {state, have, of}.";
     "explorer.collection_of" Public "chain?, id | ids" "The collections an inscription is in (ids: up to 500 at once, answered as items in order).";
@@ -1023,6 +1031,11 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("wrap", "string", "How a multisig vault is held: sh, wsh or sh-wsh."),
     ("symbol", "string", "A dune's symbol: one character (an emoji or a letter)."),
     ("divisibility", "integer", "A dune's decimals, 0 to 38."),
+    ("category_id", "string", "A CashTokens category (Bitcoin Cash): its id, 64 hex characters, shown as a txid is."),
+    ("commitment", "string", "A CashTokens NFT's commitment as hex (empty: none)."),
+    ("nft_coin", "string", "The coin holding the CashTokens NFT to send: txid:vout."),
+    ("allow_burn", "boolean", "Let this send destroy tokens (a recipient to: \"burn\"); without it a send that would burn any is refused."),
+    ("capability", "string", "A new CashTokens NFT's capability: none, mutable or minting."),
     ("premine", "string", "Amount etched straight to this wallet (decimal, in the dune's decimals)."),
     ("cap", "integer", "Number of mints a dune's open minting allows."),
     ("height_start", "integer", "Block from which a dune can be minted."),
@@ -1231,7 +1244,7 @@ pub fn route_of(name: &str) -> String {
 /// `every_command_has_an_area` (tests) keeps a new prefix from landing in no area.
 pub const AREAS: &[(&str, &[&str])] = &[
     ("Wallet & sends", &["wallet", "tx", "psbt", "faucet", "mweb", "market.holdings", "start"]),
-    ("Inscriptions & tokens", &["ord", "inscribe", "token", "tokens", "token20", "linsc", "dunes", "collections", "map", "name"]),
+    ("Inscriptions & tokens", &["ord", "inscribe", "token", "tokens", "token20", "linsc", "dunes", "cashtokens", "collections", "map", "name"]),
     ("Swaps & trade", &["swap", "trade", "market", "hdplay"]),
     ("Multisig", &["multisig"]),
     ("Borrow & DigiDollar", &["borrow", "dd"]),

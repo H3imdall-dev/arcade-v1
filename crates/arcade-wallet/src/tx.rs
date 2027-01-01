@@ -96,6 +96,10 @@ fn message(p: &ChainParams, pre: &[u8]) -> arcade_chain::Hash256 {
 
 /// Sign every input (all P2PKH, all spendable by `key`) with SIGHASH_ALL.
 pub fn sign_p2pkh(p: &ChainParams, utxos: &[Utxo], outs: &[TxOutSpec], key: &SecretKey, time: u32) -> Tx {
+    if p.format.cash {
+        // Bitcoin Cash signs with SIGHASH_FORKID ([`sign_keys`]).
+        return sign_keys(p, 1, utxos, outs, std::slice::from_ref(key), time).expect("every coin is the key's P2PKH");
+    }
     let pk: PublicKey = PublicKey::from_secret_key(SECP256K1, key);
     let mut sigs = Vec::with_capacity(utxos.len());
     for i in 0..utxos.len() {
@@ -121,6 +125,10 @@ pub fn sign_p2pkh(p: &ChainParams, utxos: &[Utxo], outs: &[TxOutSpec], key: &Sec
 
 /// Verify a P2PKH input signature we produced (self-check before broadcasting).
 pub fn verify_p2pkh_input(p: &ChainParams, tx: &Tx, utxos: &[Utxo], i: usize) -> bool {
+    if p.format.cash {
+        let key_hash = arcade_ledger::script::pushes(&tx.inputs[i].script_sig).get(1).map(|k| arcade_ledger::address::p2pkh_script(&arcade_ledger::address::hash160(k)));
+        return key_hash.as_deref() == Some(utxos[i].script.as_slice()) && crate::verify::input(p, tx, utxos, i).is_ok();
+    }
     let pushes = arcade_ledger::script::pushes(&tx.inputs[i].script_sig);
     if pushes.len() != 2 {
         return false;
@@ -167,6 +175,34 @@ pub(crate) fn bip143_digest(version: i32, utxos: &[Utxo], outs: &[TxOutSpec], i:
 }
 
 pub(crate) fn bip143_digest_with(version: i32, utxos: &[Utxo], sequences: &[u32], lock_time: u32, outs: &[TxOutSpec], i: usize, h: &[u8; 20]) -> [u8; 32] {
+    bip143_digest_typed(version, utxos, sequences, lock_time, outs, i, h, SIGHASH_ALL)
+}
+
+/// Bitcoin Cash's hash type for this module's signatures: SIGHASH_ALL | SIGHASH_FORKID (fork id 0).
+pub const SIGHASH_ALL_FORKID: u32 = 0x41;
+
+/// [`bip143_digest_with`] under `hash_type`: Bitcoin Cash signs its key-hash coins with this digest and
+/// [`SIGHASH_ALL_FORKID`] (Bitcoin Cash Node's SignatureHash; a coin without tokens).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bip143_digest_typed(version: i32, utxos: &[Utxo], sequences: &[u32], lock_time: u32, outs: &[TxOutSpec], i: usize, h: &[u8; 20], hash_type: u32) -> [u8; 32] {
+    bip143_digest_token(version, utxos, sequences, lock_time, outs, i, h, &[], hash_type)
+}
+
+/// A Bitcoin Cash coin's script read as its token prefix (0xEF and the token's data, as stored ahead of the locking
+/// script: arcade_chain::cashtoken) and the locking script after it; no prefix, or one that doesn't parse: empty and
+/// all of it.
+pub fn cash_parts(script: &[u8]) -> (&[u8], &[u8]) {
+    match arcade_chain::cashtoken::split(script) {
+        arcade_chain::cashtoken::Prefix::Token(_, lock) => (&script[..script.len() - lock.len()], lock),
+        _ => (&[], script),
+    }
+}
+
+/// [`bip143_digest_typed`] for a coin holding tokens: Bitcoin Cash Node's SignatureHash puts the coin's token prefix
+/// (`token`: 0xEF and its data) right before the script code's length (Upgrade 9), so software that doesn't know
+/// tokens can't sign them away.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bip143_digest_token(version: i32, utxos: &[Utxo], sequences: &[u32], lock_time: u32, outs: &[TxOutSpec], i: usize, h: &[u8; 20], token: &[u8], hash_type: u32) -> [u8; 32] {
     let mut prevouts = Vec::new();
     let mut seqs = Vec::new();
     for (u, q) in utxos.iter().zip(sequences) {
@@ -180,6 +216,7 @@ pub(crate) fn bip143_digest_with(version: i32, utxos: &[Utxo], sequences: &[u32]
     pre.extend_from_slice(&sha256d(&seqs).0);
     pre.extend_from_slice(&utxos[i].outpoint.txid.0);
     pre.extend_from_slice(&utxos[i].outpoint.vout.to_le_bytes());
+    pre.extend_from_slice(token);
     // scriptCode: the P2PKH script of the key hash, with its length.
     pre.push(25);
     pre.extend_from_slice(&arcade_ledger::address::p2pkh_script(h));
@@ -187,7 +224,7 @@ pub(crate) fn bip143_digest_with(version: i32, utxos: &[Utxo], sequences: &[u32]
     pre.extend_from_slice(&sequences[i].to_le_bytes());
     pre.extend_from_slice(&sha256d(&outputs_bytes(outs)).0);
     pre.extend_from_slice(&lock_time.to_le_bytes());
-    pre.extend_from_slice(&SIGHASH_ALL.to_le_bytes());
+    pre.extend_from_slice(&hash_type.to_le_bytes());
     sha256d(&pre).0
 }
 
@@ -265,8 +302,20 @@ pub fn sign_keys(p: &ChainParams, version: i32, utxos: &[Utxo], outs: &[TxOutSpe
         der
     };
     for (i, u) in utxos.iter().enumerate() {
-        let s = signers.iter().find(|s| s.signs(&u.script)).ok_or("a coin this key can't sign for")?;
-        if u.script == s.p2pkh {
+        // Bitcoin Cash: a token coin's script is its token prefix, then the locking script the key signs for.
+        let (token, lock) = if p.format.cash { cash_parts(&u.script) } else { (&[][..], u.script.as_slice()) };
+        let s = signers.iter().find(|s| s.signs(lock)).ok_or("a coin this key can't sign for")?;
+        if lock == s.p2pkh && p.format.cash {
+            // Bitcoin Cash: BIP143's digest under SIGHASH_ALL | SIGHASH_FORKID, with a token coin's prefix in it.
+            let d = bip143_digest_token(version, utxos, &vec![u32::MAX; utxos.len()], 0, outs, i, &s.h, token, SIGHASH_ALL_FORKID);
+            let mut der = crate::oldtables::sign_for(p, s.key, &d).serialize_der().to_vec();
+            der.push(SIGHASH_ALL_FORKID as u8);
+            let mut ss = Vec::new();
+            push(&mut ss, &der);
+            push(&mut ss, &s.pk.serialize());
+            script_sigs.push(ss);
+            witnesses.push(Vec::new());
+        } else if u.script == s.p2pkh {
             let ins: Vec<(OutPoint, Vec<u8>)> =
                 utxos.iter().enumerate().map(|(j, x)| (x.outpoint, if i == j { x.script.clone() } else { vec![] })).collect();
             let mut pre = serialize(p, version, time, &ins, outs);

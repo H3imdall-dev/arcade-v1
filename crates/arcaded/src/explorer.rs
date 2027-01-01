@@ -23,6 +23,9 @@ use arcade_store::key::be_u64;
 use base64::Engine as _;
 use serde_json::{json, Value};
 
+/// CashTokens (Bitcoin Cash): the explorer.cashtoken* reads (ctok.rs).
+mod ctok;
+
 type R = Result<Value, String>;
 fn e(x: impl std::fmt::Display) -> String {
     x.to_string()
@@ -49,6 +52,8 @@ pub fn unit(p: &ChainParams) -> &'static str {
         "bel" => "BEL",
         "lky" => "LKY",
         "jkc" => "JKC",
+        "bch" => "BCH",
+        "bchtest" | "bchchip" => "tBCH",
         _ => "",
     }
 }
@@ -158,6 +163,7 @@ pub const FORWARDABLE: &[&str] = &[
     "explorer.arc_ledger", "explorer.token_note", "explorer.prize_rows", "explorer.arc_blobs", "explorer.arc_fog_nodes",
     "explorer.richlist", "explorer.dunes", "explorer.dune", "explorer.dune_holders", "explorer.dune_events", "explorer.dune_outpoints",
     "explorer.launch", "explorer.mint_of", "explorer.raw_txs",
+    "explorer.cashtokens", "explorer.cashtoken", "explorer.cashtoken_holders", "explorer.cashtoken_nfts", "explorer.cashtoken_activity",
 ];
 
 /// What apps may read through the page API (GET /r/explorer/<name>?args=<json>, `page_read`): the public
@@ -175,6 +181,7 @@ pub const PAGE_READS: &[&str] = &[
     "explorer.arc_storage_summary", "explorer.arc_segments", "explorer.arc_holders", "explorer.arc_payouts",
     "explorer.arc_machines", "explorer.arc_nodes", "explorer.arc_blobs", "explorer.arc_fog_nodes",
     "explorer.msg_rows", "explorer.msg_file", "explorer.richlist", "explorer.dunes", "explorer.dune", "explorer.dune_holders", "explorer.dune_events",
+    "explorer.cashtokens", "explorer.cashtoken", "explorer.cashtoken_holders", "explorer.cashtoken_nfts", "explorer.cashtoken_activity",
 ];
 
 /// GET /r/explorer/<name>?args=<json>: the public read explorer.<name> (/r/explorer/chains: chains.list),
@@ -370,6 +377,7 @@ fn needed_index(cmd: &str, req: &Value) -> Option<&'static str> {
         "explorer.dogefeed" | "explorer.dogefeed_tx" | "explorer.dogefeed_inscription" | "explorer.dogefeed_address" => "dogefeed",
         "explorer.msg_file" => "messages",
         "explorer.dunes" | "explorer.dune" | "explorer.dune_holders" | "explorer.dune_events" | "explorer.dune_outpoints" => "dunes",
+        c if c.starts_with("explorer.cashtoken") => "cashtokens",
         "explorer.msg_rows" => match req["table"].as_str() {
             Some("profile") => "profiles",
             Some("tag") => "ledger",
@@ -1598,6 +1606,11 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
         }
         // Dunes (docs/DUNES.md): the list newest first (or one by id / name with `q`), one dune, its
         // holders (coins holding it, with their owners) and its events, newest first.
+        // CashTokens (Bitcoin Cash): categories newest first, one category, its holders, NFTs and activity (ctok.rs).
+        "explorer.cashtokens" | "explorer.cashtoken" | "explorer.cashtoken_holders" | "explorer.cashtoken_nfts" | "explorer.cashtoken_activity" => {
+            x.need("cashtokens")?;
+            ctok::read(&x, cmd, req)
+        }
         "explorer.dunes" => {
             x.need("dunes")?;
             let (off, want) = (req["offset"].as_u64().unwrap_or(0), n(25, 100) as usize);
@@ -2483,6 +2496,9 @@ fn summary(x: &Ctx) -> R {
         v["dunes"] = json!(dunes::count(&x.node.chain, c));
         v["dune_rows"] = json!(dunes::list(&x.node.chain, c, 0, 6, Some(t)));
     }
+    if x.has("cashtokens") {
+        ctok::summary(x, &mut v);
+    }
     if x.has("names") {
         let pre = KeyBuf::new().u16(c).u8(0).done();
         v["names"] = json!(tip_counts(x, t).0);
@@ -2641,6 +2657,9 @@ fn out_json(x: &Ctx, txid: &Hash256, vout: u32, value: u64, script: &[u8]) -> Va
         o["data"] = json!(data);
         o["decoded"] = decoded;
     }
+    if x.p.format.cash {
+        ctok::output(script, &mut o);
+    }
     o
 }
 
@@ -2713,7 +2732,11 @@ fn tx(x: &Ctx, id: &str) -> R {
         let o = prev.as_ref().and_then(|p| p.outputs.get(i.prevout.vout as usize));
         total_in += o.map(|o| o.value).unwrap_or(0);
         let a = o.and_then(|o| address::address_of(&o.script_pubkey, x.p));
-        json!({"txid": i.prevout.txid.to_hex(), "vout": i.prevout.vout, "value": o.map(|o| o.value), "address": a, "tag": a.as_deref().and_then(|a| tag_of(x, a))})
+        let mut v = json!({"txid": i.prevout.txid.to_hex(), "vout": i.prevout.vout, "value": o.map(|o| o.value), "address": a, "tag": a.as_deref().and_then(|a| tag_of(x, a))});
+        if let (true, Some(o)) = (x.p.format.cash, o) {
+            ctok::output(&o.script_pubkey, &mut v);
+        }
+        v
     }).collect();
     let mut outputs: Vec<Value> = t.outputs.iter().enumerate().map(|(k, o)| out_json(x, &txid, k as u32, o.value, &o.script_pubkey)).collect();
     // Dunes (docs/DUNES.md): the dunestone read for people, and the dunes each unspent output holds.
@@ -2951,6 +2974,10 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
         v["dunes_indexed_to"] = json!(x.node.chain.indexed_to(c, dunes::INDEX).ok().flatten());
         v["dunes_start"] = json!(dunes::START_DOGE);
         v["dunes_tip"] = json!(tip(x));
+    }
+    // CashTokens (Bitcoin Cash): the address to be paid tokens at, and with the index what it holds per category.
+    if x.p.format.cash {
+        ctok::address(x, &script, &mut v);
     }
     // The arcade ledger: the address's arcade tokens and arcade inscriptions.
     if x.has("ledger") {

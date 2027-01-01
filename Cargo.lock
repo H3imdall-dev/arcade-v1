@@ -138,6 +138,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "arcade-bchvm"
+version = "0.1.0"
+dependencies = [
+ "arcade-chain",
+ "hex",
+ "num-bigint",
+ "ripemd",
+ "secp256k1",
+ "serde_json",
+ "sha1",
+ "sha2 0.11.1",
+ "zstd",
+]
+
+[[package]]
 name = "arcade-chain"
 version = "0.1.0"
 dependencies = [
@@ -145,6 +160,7 @@ dependencies = [
  "hex",
  "ripemd",
  "scrypt",
+ "serde_json",
  "sha2 0.11.1",
  "skein",
  "thiserror 1.0.69",
@@ -154,6 +170,7 @@ dependencies = [
 name = "arcade-chaindb"
 version = "0.1.0"
 dependencies = [
+ "arcade-bchvm",
  "arcade-chain",
  "arcade-store",
  "bitcoinconsensus",
@@ -310,6 +327,7 @@ dependencies = [
 name = "arcade-wallet"
 version = "0.1.0"
 dependencies = [
+ "arcade-bchvm",
  "arcade-chain",
  "arcade-chaindb",
  "arcade-ledger",

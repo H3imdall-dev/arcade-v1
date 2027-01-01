@@ -107,6 +107,8 @@ pub struct Net {
     pub listed: &'static [&'static str],
     /// The chains listed from rules version 4 on ([`rules_v4`], ARCADE issue #6), on top of `listed`.
     pub listed_v4: &'static [&'static str],
+    /// The chains listed from rules version 15 on ([`RULES_BCH`]), on top of those.
+    pub listed_v15: &'static [&'static str],
     /// Target seconds between blocks, as the difficulty follows the clock: [`BLOCK_SECONDS`]. Only a local
     /// test chain (`--arc-local` settings, `block_seconds`) sets less, so its tests see many epochs and audit
     /// periods in minutes.
@@ -142,8 +144,8 @@ pub const BLOB_TEMPORARY: u64 = 90 * 24 * 3600;
 /// orphan listings replaced, docs/ARC-ROOTS.md; and the dunes family listed, [`RULES_DUNES`]): see [`rules_v10`].
 /// Version 11 (an audit pick of a superseded replica goes with it): see [`rules_v11`]. Version 12 (ord packs on every
 /// chain): see [`rules_v12`]. Version 14 (HDPlay's journals listed): see [`RULES_HDPLAY`]. 13 names no rules: a proposal had
-/// the number when 14 was scheduled, and takes a later one.
-pub const RULES_KNOWN: u32 = 14;
+/// the number when 14 was scheduled, and takes a later one. Version 15 (Bitcoin Cash listed): see [`RULES_BCH`].
+pub const RULES_KNOWN: u32 = 15;
 
 /// The testnet height rules version 6 starts at (CONSENSUS: set in the release that ships it, ahead of the tip; this is
 /// a placeholder until then). [`TESTNET`]'s schedule reads it.
@@ -189,6 +191,12 @@ pub const RULES_V12_HEIGHT: u64 = 24_000;
 /// (Martin 2026-12-26), so a block from here says version 14. An arcade that knows only version 12 (v0.1.244, v0.1.245)
 /// stops at this block as an older one does. HDPlay itself starts on Dogecoin about then (arcade_ledger::hdplay::DOGE_FROM).
 pub const RULES_V14_HEIGHT: u64 = RULES_V12_HEIGHT;
+
+/// The testnet height rules version 15 (Bitcoin Cash listed, [`RULES_BCH`]) starts at (CONSENSUS): a proposal, set when
+/// the tip was 27,099 (2027-01-01), about five days ahead. The release that ships it must be out well before this height
+/// (move it if it isn't): an arcade that doesn't know version 15 stops at this block. Not next to an epoch's end.
+/// [`TESTNET`]'s schedule reads it; nothing else names the number. Mainnet: not scheduled.
+pub const RULES_V15_HEIGHT: u64 = 30_000;
 
 /// Whether rules version 4 applies to the block at `height` (testnet only so far; the height is set in the release
 /// that ships it, about a day ahead): Shibacoin, Bellscoin, Luckycoin and Junkcoin listed and the
@@ -301,6 +309,17 @@ pub fn hdplay_listed(net: &Net, height: u64) -> bool {
     net.rules_at(height) >= RULES_HDPLAY
 }
 
+/// The rules version from which Bitcoin Cash and its testnet4 are listed ([`Net::listed_v15`]): their blocks and the coins
+/// each block spends are sealed, audited and paid as any listed chain's. Blocks are units as the chain's nodes send them;
+/// a coin's script in the coins records is the output's whole field, a CashTokens prefix included, as the transaction
+/// has it (a coins proof compares the two). The cashtokens index has no journal family, so it isn't paid.
+pub const RULES_BCH: u32 = 15;
+
+/// Whether [`Net::listed_v15`] is listed at `height` ([`RULES_BCH`]): only where a network schedules it.
+pub fn bch_listed(net: &Net, height: u64) -> bool {
+    net.rules_at(height) >= RULES_BCH
+}
+
 /// The mainnet height rules version 8 starts at (CONSENSUS): ten years of 150-second blocks after genesis (10 ×
 /// 210,384, rounded down to an epoch's start), so about 2037-01-01. Mining and its 5 ARCADE a block switch on there for
 /// everyone at once; it is told to the mesh with the rest of the schedule, so every arcade knows it from the start.
@@ -387,11 +406,12 @@ impl Net {
         self.rules.iter().filter(|(_, from)| *from <= height).map(|(v, _)| *v).max().unwrap_or(1)
     }
 
-    /// The listed chains (§2.3) for the block at `height`: `listed`, and `listed_v4` where [`rules_v4`] holds. A catalog
-    /// entry is judged at its block's height; views ask for the next block's.
+    /// The listed chains (§2.3) for the block at `height`: `listed`, `listed_v4` where [`rules_v4`] holds and
+    /// `listed_v15` where [`bch_listed`] does. A catalog entry is judged at its block's height; views ask for the next block's.
     pub fn listed_at(&self, height: u64) -> impl Iterator<Item = &'static str> + '_ {
         let more: &'static [&'static str] = if rules_v4(self, height) { self.listed_v4 } else { &[] };
-        self.listed.iter().chain(more).copied()
+        let bch: &'static [&'static str] = if bch_listed(self, height) { self.listed_v15 } else { &[] };
+        self.listed.iter().chain(more).chain(bch).copied()
     }
 
     /// Whether `chain` (V1.0's key) is listed for the block at `height`.
@@ -418,6 +438,8 @@ pub const MAINNET: Net = Net {
     // Mainnet's list is unchanged by rules version 4 (#6 lists Shibacoin, Bellscoin, Luckycoin and Junkcoin on the
     // testnet only, and mainnet has no version 4 height).
     listed_v4: &[],
+    // No version 15 height here either.
+    listed_v15: &[],
     block_seconds: BLOCK_SECONDS,
     // Every version the testnet runs, from block 0 (SadFrog 2026-12-20: "add all rules from testnets versions onto
     // mainnet from block 0"): time keepers (2), blobs (3), #6/#10/#11/#14/#20 (4, with mainnet's draw weight wait kept,
@@ -445,6 +467,8 @@ pub const TESTNET: Net = Net {
     listed: &["arctest", "pep", "peptest", "doge", "dgb", "dgbtest", "flop", "wjk", "kot", "ltc", "ltctest", "btc"],
     // Rules version 4 (#6): Shibacoin, Bellscoin, Luckycoin and Junkcoin, from its height.
     listed_v4: &["shic", "bel", "lky", "jkc"],
+    // Rules version 15: Bitcoin Cash and its testnet4, from its height (chipnet, where rules change first, is not listed).
+    listed_v15: &["bch", "bchtest"],
     block_seconds: BLOCK_SECONDS,
     // Restarted 2026-11-15 (Martin: "restart + carry ledger"): version 3 (blobs, the tenth with its challenge window, on
     // top of version 2's time keepers and writer's share) from block 0. The chain before ran 1 from 0 and 2 from 1,065.
@@ -457,7 +481,8 @@ pub const TESTNET: Net = Net {
     // Version 9 (ord packs in the catalog) from [`RULES_V9_HEIGHT`]: the schedule goes from 7 straight to 9. Version 10
     // (arc roots and the dunes family) from [`RULES_V10_HEIGHT`]. Version 11 (a superseded replica's audit picks go
     // with it) from [`RULES_V11_HEIGHT`]. Version 12 (ord packs on every chain) and 14 (HDPlay listed) from [`RULES_V14_HEIGHT`], as one entry: two versions can't start at one height, and a block there says 14.
-    rules: &[(3, 0), (4, 1_000), (5, 2_150), (6, RULES_V6_HEIGHT), (7, RULES_V7_HEIGHT), (9, RULES_V9_HEIGHT), (10, RULES_V10_HEIGHT), (11, RULES_V11_HEIGHT), (14, RULES_V14_HEIGHT)],
+    // Version 15 (Bitcoin Cash listed) from [`RULES_V15_HEIGHT`].
+    rules: &[(3, 0), (4, 1_000), (5, 2_150), (6, RULES_V6_HEIGHT), (7, RULES_V7_HEIGHT), (9, RULES_V9_HEIGHT), (10, RULES_V10_HEIGHT), (11, RULES_V11_HEIGHT), (14, RULES_V14_HEIGHT), (15, RULES_V15_HEIGHT)],
     audit_period: AUDIT_PERIOD_BLOCKS,
     blob_window: BLOB_WINDOW,
     blob_temporary: BLOB_TEMPORARY,
@@ -522,7 +547,7 @@ mod tests {
         assert!(rules_v8(&v8_9, 2_000) && rules_v8(&v8_9, 3_000) && !rules_v9(&v8_9, 2_999));
         // The testnet's own schedule: 9 from its constant, straight after 7, and never 8 (work stamps are not
         // scheduled there); the versions before keep their heights.
-        assert_eq!(TESTNET.rules, &[(3, 0), (4, 1_000), (5, 2_150), (6, 2_725), (7, 4_247), (9, 13_000), (10, 15_000), (11, RULES_V11_HEIGHT), (14, RULES_V14_HEIGHT)]);
+        assert_eq!(TESTNET.rules, &[(3, 0), (4, 1_000), (5, 2_150), (6, 2_725), (7, 4_247), (9, 13_000), (10, 15_000), (11, RULES_V11_HEIGHT), (14, RULES_V14_HEIGHT), (15, RULES_V15_HEIGHT)]);
         // Version 12 (ord packs on every chain) after 11, at a height not next to an epoch's end.
         assert!(RULES_V11_HEIGHT < RULES_V12_HEIGHT && !(80..100).contains(&(RULES_V12_HEIGHT % 100)));
         assert_eq!((TESTNET.rules_at(RULES_V12_HEIGHT - 1), TESTNET.rules_at(RULES_V12_HEIGHT)), (11, 14));
@@ -539,7 +564,10 @@ mod tests {
         // Version 11 (a superseded replica's picks go with it) from its constant, straight after 10; not next to an
         // epoch's end; never on mainnet.
         assert!(RULES_V10_HEIGHT < RULES_V11_HEIGHT && !(80..100).contains(&(RULES_V11_HEIGHT % 100)));
-        assert_eq!((TESTNET.rules_at(RULES_V11_HEIGHT), TESTNET.rules_at(RULES_V12_HEIGHT - 1), TESTNET.rules_at(u64::MAX)), (11, 11, 14));
+        assert_eq!((TESTNET.rules_at(RULES_V11_HEIGHT), TESTNET.rules_at(RULES_V12_HEIGHT - 1), TESTNET.rules_at(u64::MAX)), (11, 11, 15));
+        // Version 15 (Bitcoin Cash listed) from its constant, straight after 14; not next to an epoch's end.
+        assert!(RULES_V14_HEIGHT < RULES_V15_HEIGHT && !(80..100).contains(&(RULES_V15_HEIGHT % 100)));
+        assert_eq!((TESTNET.rules_at(RULES_V15_HEIGHT - 1), TESTNET.rules_at(RULES_V15_HEIGHT)), (14, 15));
         assert!(!rules_v11(&TESTNET, RULES_V11_HEIGHT - 1) && rules_v11(&TESTNET, RULES_V11_HEIGHT) && rules_v10(&TESTNET, RULES_V11_HEIGHT));
         assert!([0, RULES_V11_HEIGHT, MAINNET_V8_HEIGHT, u64::MAX].iter().all(|h| rules_v11(&MAINNET, *h)));
         assert!(!rules_v10(&TESTNET, RULES_V10_HEIGHT - 1) && rules_v10(&TESTNET, RULES_V10_HEIGHT) && rules_v10(&TESTNET, u64::MAX));
@@ -586,6 +614,19 @@ mod tests {
             assert!(!MAINNET.is_listed_at(c, u64::MAX) && !main4.is_listed_at(c, 700) && !main4.is_listed_at(c, u64::MAX));
         }
         assert_eq!(main4.listed_at(700).collect::<Vec<_>>(), MAINNET.listed);
+    }
+
+    #[test]
+    fn bitcoin_cash_is_listed_from_rules_version_15_on_the_testnet() {
+        let from = RULES_V15_HEIGHT;
+        for c in ["bch", "bchtest"] {
+            assert!(!TESTNET.is_listed_at(c, 0) && !TESTNET.is_listed_at(c, from - 1), "{c} below the version 15 height");
+            assert!(TESTNET.is_listed_at(c, from) && TESTNET.is_listed_at(c, u64::MAX), "{c} from it");
+            assert!(!MAINNET.is_listed_at(c, u64::MAX));
+            assert!(arcade_chain::params::by_key(c).is_some_and(|p| p.format.cash && !p.format.auxpow));
+        }
+        assert!(!TESTNET.is_listed_at("bchchip", u64::MAX));
+        assert_eq!(TESTNET.listed_at(from).count(), TESTNET.listed_at(from - 1).count() + 2);
     }
 
     #[test]

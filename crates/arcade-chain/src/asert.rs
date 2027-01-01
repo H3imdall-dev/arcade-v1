@@ -46,6 +46,45 @@ impl Asert {
         bits_from_target(self.target(reference, time_diff, height as i64 - self.from as i64, limit))
     }
 
+    /// [`Self::next_bits`] under a tick schedule (CHIP-2025-03 GetNextASERTWorkRequired, [`crate::fastblocks`]): the
+    /// schedule counted from the anchor's tick (its height × the spacing) to the parent's, and the target scaled by
+    /// the spacing over the block's own interval. Off, it is [`Self::next_bits`].
+    pub fn next_bits_ticks(&self, pow_limit_bits: u32, anchor: Anchor, height: u32, parent_time: u32, sched: &crate::fastblocks::Schedule) -> u32 {
+        let limit = target_from_bits(pow_limit_bits).expect("a valid powLimit");
+        let reference = match target_from_bits(anchor.bits) {
+            Some(t) if !t.is_zero() && t <= limit => t,
+            _ => return pow_limit_bits,
+        };
+        let time_diff = parent_time as i64 - anchor.parent_time as i64;
+        // T(parent) - anchor tick, never below 0 here (the rule starts above the anchor).
+        let tick_delta = sched.tick(height - 1) as i64 - self.anchor_height() as i64 * self.spacing;
+        bits_from_target(self.target_ticks(reference, time_diff, tick_delta, sched.interval(height) as i64, limit))
+    }
+
+    /// CalculateASERT of asert_ticks.cpp: the exponent from `tick_delta` (the parent's tick less the anchor's) plus the
+    /// anchor's own interval (the spacing), then the target times spacing / `next_ideal` (an exact divisor), powLimit
+    /// where that passes it.
+    pub(crate) fn target_ticks(&self, reference: U256, time_diff: i64, tick_delta: i64, next_ideal: i64, limit: U256) -> U256 {
+        assert!(tick_delta >= 0 && next_ideal > 0 && self.spacing % next_ideal == 0, "ASERT: a non-conforming schedule");
+        let exponent = (time_diff - (tick_delta + self.spacing)) * 65536 / self.half_life;
+        let shifts = (exponent >> 16) - 16;
+        let frac = exponent as u16 as u64;
+        let factor = 65536 + ((195_766_423_245_049 * frac + 971_821_376 * frac * frac + 5_127 * frac * frac * frac + (1 << 47)) >> 48);
+        let t = wrapping_mul_u64(reference, factor);
+        let by = shifts.unsigned_abs().min(256) as u32;
+        let mut t = if shifts <= 0 {
+            t.shr(by)
+        } else {
+            let up = t.shl(by);
+            if up.shr(by) == t { up } else { limit }
+        };
+        if next_ideal != self.spacing {
+            let k = (self.spacing / next_ideal) as u64;
+            t = if t > limit.div_u64(k) { limit } else { wrapping_mul_u64(t, k) };
+        }
+        if t.is_zero() { U256([1, 0, 0, 0]) } else { t.min(limit) }
+    }
+
     /// CalculateASERT: `time_diff` from the anchor's parent to the block's parent, `height_diff`
     /// from the anchor to the block's parent.
     fn target(&self, reference: U256, time_diff: i64, height_diff: i64, limit: U256) -> U256 {
@@ -144,6 +183,46 @@ mod tests {
             let got = bits_from_target(rule.target(target_from_bits(bits).unwrap(), dt, dh, target_from_bits(limit).unwrap()));
             assert_eq!(got, want, "limit {limit:08x} anchor {bits:08x} time {dt} height {dh}: {got:08x}, not {want:08x}");
         }
+    }
+
+    /// The tick form with no faster blocks is the old one, value for value (the vectors at Bitcoin Cash's spacing too).
+    #[test]
+    fn ticks_off_are_the_old_rule() {
+        use crate::fastblocks::Schedule;
+        for rule in [Asert { from: 271_000, spacing: 120, half_life: 10_800 }, Asert { from: 661_648, spacing: 600, half_life: 172_800 }] {
+            for &(limit, bits, dt, dh, _) in VECTORS {
+                let (r, l) = (target_from_bits(bits).unwrap(), target_from_bits(limit).unwrap());
+                assert_eq!(rule.target_ticks(r, dt, dh * rule.spacing, rule.spacing, l), rule.target(r, dt, dh, l));
+            }
+            // Ticks are Bitcoin Cash's 600 seconds.
+            if rule.spacing != 600 {
+                continue;
+            }
+            let a = Anchor { bits: 0x1804dafe, parent_time: 1_605_447_844 };
+            for (h, pt) in [(661_648u32, 1_605_448_400u32), (700_000, 1_628_000_000), (900_000, 1_740_000_000)] {
+                assert_eq!(rule.next_bits_ticks(0x1d00ffff, a, h, pt, &Schedule::OFF), rule.next_bits(0x1d00ffff, a, h, pt));
+            }
+        }
+    }
+
+    /// On (CHIP-2025-03): one-minute blocks on schedule get ten times the anchor's target (a tenth of its difficulty).
+    #[test]
+    fn ticks_on_scale_the_target() {
+        use crate::fastblocks::Schedule;
+        let rule = Asert { from: 661_648, spacing: 600, half_life: 172_800 };
+        let a = Anchor { bits: 0x1804dafe, parent_time: 1_605_447_844 };
+        let last = 700_000u32;
+        let s = Schedule { last_slow: Some(last) };
+        // The parent's time on schedule: the anchor's parent + the anchor's own 600 + the ticks since.
+        let on = |h: u32| (a.parent_time as u64 + 600 + s.tick(h - 1) - (rule.from as u64 - 1) * 600) as u32;
+        assert_eq!(rule.next_bits_ticks(0x1d00ffff, a, last, on(last), &s), a.bits);
+        let ten = wrapping_mul_u64(target_from_bits(a.bits).unwrap(), 10);
+        for h in [last + 1, last + 2, last + 1000] {
+            assert_eq!(rule.next_bits_ticks(0x1d00ffff, a, h, on(h), &s), bits_from_target(ten), "{h}");
+        }
+        // Easier than powLimit after the scaling: powLimit.
+        let easy = Anchor { bits: 0x1d00ffff, ..a };
+        assert_eq!(rule.next_bits_ticks(0x1d00ffff, easy, last + 5, on(last + 5), &s), 0x1d00ffff);
     }
 
     #[test]

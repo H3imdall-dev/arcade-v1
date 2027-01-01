@@ -1,8 +1,9 @@
 //! One transaction in a block here, checked as the chain's own nodes would: what a swap asks of the other side's lock
 //! (see `BlockRules::enforced`).
 //!
-//! Every input's script is run by libbitcoinconsensus with the chain's flags at the block's height, so every kind of coin
-//! and every hash type is covered, each input on its own. The coins it spends come from the block's undo record (nothing
+//! Every input's script is run by libbitcoinconsensus with the chain's flags at the block's height (on a Bitcoin Cash
+//! network by arcade_bchvm, with Bitcoin Cash Node's), so every kind of coin and every hash type is covered, each input
+//! on its own. The coins it spends come from the block's undo record (nothing
 //! is fetched); once that is gone, from their own transactions, at most [`MOST_FETCHED`] of them.
 
 use crate::db::{decode_coin, ChainDb, Coin};
@@ -77,6 +78,9 @@ impl ChainDb {
 /// [`ChainDb::check_tx`] of the coins as read. One input that is wrong is enough, whatever can't be told of the others.
 pub fn check(params: &ChainParams, tx: &Tx, height: u32, spent: &[Option<Coin>]) -> TxCheck {
     let Some(flags) = script_flags(params, height, true) else { return TxCheck::Unknown(format!("{}'s scripts can't be run here", params.name)) };
+    if params.format.cash {
+        return check_cash(params, tx, height, spent);
+    }
     let prefix = params.block_rules.and_then(|b| (b.sighash_prefix)(height));
     let bytes = if tx.hogex { tx.encode_legacy() } else { tx.raw.clone() };
     let all: Option<Vec<bitcoinconsensus::Utxo>> = spent.iter().map(|s| {
@@ -111,6 +115,39 @@ pub fn check(params: &ChainParams, tx: &Tx, height: u32, spent: &[Option<Coin>])
         return TxCheck::Unknown(why);
     }
     let (ins, outs) = (spent.iter().flatten().map(|s| s.value as u128).sum::<u128>(), tx.outputs.iter().map(|o| o.value as u128).sum::<u128>());
+    if ins < outs {
+        return TxCheck::Bad(format!("it pays out {outs} and spends {ins}"));
+    }
+    TxCheck::Good
+}
+
+/// [`check`] on a Bitcoin Cash network: every input on arcade_bchvm with Bitcoin Cash Node's flags at the height.
+/// Its scripts may read any coin the transaction spends (introspection, SIGHASH_UTXOS), so all must be known.
+fn check_cash(params: &ChainParams, tx: &Tx, height: u32, spent: &[Option<Coin>]) -> TxCheck {
+    let Some(h) = arcade_bchvm::flags::heights(params.key) else { return TxCheck::Unknown(format!("{}'s upgrade heights aren't known here", params.name)) };
+    let Some(all): Option<Vec<&Coin>> = spent.iter().map(Option::as_ref).collect() else {
+        let i = spent.iter().position(Option::is_none).unwrap_or(0);
+        return TxCheck::Unknown(format!("the coin of input {i} can't be read here"));
+    };
+    let coins: Vec<arcade_bchvm::Coin> = all.iter().map(|c| arcade_bchvm::Coin { value: c.value, script: &c.script }).collect();
+    let ctx = arcade_bchvm::TxContext::new(tx, &coins);
+    let flags = arcade_bchvm::flags::block_flags(&h, height);
+    let mut checks = 0i64;
+    for (i, s) in all.iter().enumerate() {
+        match arcade_bchvm::verify_input(&ctx, i, flags) {
+            Ok(m) => checks += m.sig_checks,
+            Err(e) => return TxCheck::Bad(format!("input {i} isn't signed for ({e})")),
+        }
+        if let Some(need) = params.value_rules.filter(|_| s.coinbase).map(|v| (v.maturity)(s.height)) {
+            if height.saturating_sub(s.height) < need {
+                return TxCheck::Bad(format!("input {i} spends a mining reward too young to spend"));
+            }
+        }
+    }
+    if flags & arcade_bchvm::flags::SCRIPT_ENFORCE_SIGCHECKS != 0 && checks as u64 > arcade_bchvm::MAX_TX_SIGCHECKS {
+        return TxCheck::Bad(format!("{checks} SigChecks, over {}", arcade_bchvm::MAX_TX_SIGCHECKS));
+    }
+    let (ins, outs) = (all.iter().map(|s| s.value as u128).sum::<u128>(), tx.outputs.iter().map(|o| o.value as u128).sum::<u128>());
     if ins < outs {
         return TxCheck::Bad(format!("it pays out {outs} and spends {ins}"));
     }

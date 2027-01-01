@@ -30,4 +30,33 @@ fn main() {
     for (h, hash, why) in r.broken.iter().take(20) {
         println!("  BROKEN {h} {hash}: {why}");
     }
+    // Bitcoin Cash: ABLA's limits over the range, the closest a block came to its limit, and the state at the end
+    // against the one stored by connecting the blocks (none for a chain connected by an earlier release).
+    if let Some((limits, end)) = db.abla_limits(p, from, to).unwrap() {
+        let (mut known, mut lo, mut hi, mut closest) = (0u64, u64::MAX, 0u64, (0f64, 0u32, 0u64, 0u64));
+        for (i, l) in limits.iter().enumerate() {
+            let Some(l) = *l else { continue };
+            let h = from + i as u32;
+            known += 1;
+            (lo, hi) = (lo.min(l), hi.max(l));
+            let size = db.hash_at(p.chain_no, h).unwrap().and_then(|x| db.block_raw(p.chain_no, &x).unwrap()).map_or(0, |b| b.len() as u64);
+            if size as f64 / l as f64 > closest.0 {
+                closest = (size as f64 / l as f64, h, size, l);
+            }
+        }
+        println!("ABLA: {known} of {} limits known, from {lo} to {hi} bytes; fullest block {} at {} bytes of {} ({:.2}%)",
+            limits.len(), closest.1, closest.2, closest.3, 100.0 * closest.0);
+        println!("ABLA state at {to}: {end:?}");
+        // Faster blocks: the last 600-tick block is the first whose median time past reaches the activation time.
+        let sched = arcade_chain::fastblocks::schedule(p.key);
+        if let (Some(a), Some(t)) = (sched.last_slow, arcade_chain::fastblocks::activation_time(p.key)) {
+            let mtp = |h: u32| db.median_time_past(p.chain_no, h).unwrap();
+            println!("faster blocks after {a}: median time past at {} {:?}, at {a} {:?}, activation {t} ({})", a - 1, mtp(a - 1), mtp(a),
+                if mtp(a - 1).is_some_and(|x| x < t) && mtp(a).is_some_and(|x| x >= t) { "the first to reach it" } else { "NOT the first to reach it" });
+        }
+        match db.abla_row(p.chain_no).unwrap() {
+            Some((h, id, st)) => println!("stored ABLA row: height {h} {id} {st:?}{}", if h == to && Some(st) == end { " (the same)" } else { "" }),
+            None => println!("no stored ABLA row (blocks connected before it was kept)"),
+        }
+    }
 }

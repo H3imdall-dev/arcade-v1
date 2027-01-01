@@ -24,7 +24,7 @@ pub const MODES: &[&str] = &["light", "chain", "index", "full", "shared"];
 /// Coins besides the home chain whose arcade posts, acts and messages can be indexed (the messages index).
 pub const MESSAGE_CHAINS: &[&str] = &["pep", "doge", "dgb"];
 
-pub const INDEXES: &[&str] = &["addresses", "messages", "ledger", "profiles", "ord", "names", "maps", "tokens", "collections", "dogefeed", "runes", "dunes"];
+pub const INDEXES: &[&str] = &["addresses", "messages", "ledger", "profiles", "ord", "names", "maps", "tokens", "collections", "dogefeed", "runes", "dunes", "cashtokens"];
 /// Dunes came off this list with docs/DUNES.md (arcade_ledger::dunes).
 pub const COMING: &[&str] = &["runes"];
 /// The stack of the threads that read blocks into the indexes (and fill them in): JSON from the chain may go far deeper
@@ -60,6 +60,7 @@ pub fn indexer_name(index: &str) -> &'static str {
         "ord" | "names" | "maps" | "tokens" => "ord.v1",
         "dogefeed" => "dproto.v1",
         "dunes" => arcade_ledger::dunes::INDEX,
+        "cashtokens" => arcade_ledger::cashtokens::INDEX,
         _ => "",
     }
 }
@@ -109,6 +110,7 @@ pub(crate) fn tables_of(index: &str) -> Vec<String> {
         "collections" => s(arcade_ledger::collreg::TABLES),
         "dogefeed" => s(&arcade_ledger::dproto::tables()),
         "dunes" => s(arcade_ledger::dunes::TABLES),
+        "cashtokens" => s(arcade_ledger::cashtokens::TABLES),
         _ => vec![],
     }
 }
@@ -132,6 +134,9 @@ fn normalize(p: &ChainParams, indexes: &[String], home: bool) -> Result<Vec<Stri
         }
         if ix == "dunes" && p.key != "doge" {
             return Err("dunes are a Dogecoin protocol; they aren't on ".to_string() + p.name);
+        }
+        if ix == "cashtokens" && !arcade_ledger::cashtokens::runs_on(p) {
+            return Err("CashTokens are a Bitcoin Cash protocol; they aren't on ".to_string() + p.name);
         }
         // D:// is written on Dogecoin (DogeFeed) and, by arcades, on DigiByte, Pepecoin, Flopcoin, Wojakcoin and
         // Shibacoin (DigiFeed, PepeFeed, FlopFeed, WojakFeed, ShibaFeed) and the DigiByte and Pepecoin testnets.
@@ -208,6 +213,7 @@ fn register_shared(node: &Node, p: &'static ChainParams, indexes: &[String], sha
                 dunes_starts_over(node, p);
                 node.chain.add_indexer(c, Arc::new(arcade_ledger::dunes::DunesIndexer))
             }
+            "cashtokens" => node.chain.add_indexer(c, Arc::new(arcade_ledger::cashtokens::CashTokensIndexer)),
             "ord" => {
                 let riders: Vec<&str> = indexes.iter().map(|s| s.as_str()).filter(|i| is_rider(i)).collect();
                 node.chain.remove_indexer(c, "ord.v1");
@@ -1514,6 +1520,7 @@ fn label(p: &ChainParams, ix: &str) -> String {
         "collections" => "Collections".into(),
         "dogefeed" => crate::dproto::feed(p.key).map(|f| f.name).unwrap_or("DogeFeed").into(),
         "dunes" => "Dunes".into(),
+        "cashtokens" => "CashTokens".into(),
         _ => ix.into(),
     }
 }
@@ -1711,6 +1718,7 @@ pub fn status(node: &Node, key: &str) -> Result<Value, String> {
             "profiles" | "messages" => p.index_start as u64,
             "dogefeed" => arcade_ledger::dproto::start_of(p).unwrap_or(0) as u64,
             "dunes" => arcade_ledger::dunes::START_DOGE as u64,
+            "cashtokens" => p.index_start as u64,
             _ => ord_start(p).unwrap_or(0) as u64,
         };
         let running = node.chain.indexers_for(c).contains(&name);
@@ -1968,7 +1976,7 @@ fn quick_list(node: &Node) -> Value {
         json!({"key": p.key, "name": p.name, "installed": (home && crate::homeinst::installed()) || installed.contains(p.key) || crate::arcsvc::runs(p), "home": home, "arcade": arcade,
                "borrowed": crate::borrow::is_borrowed(p.key), "state": "loading…", "loading": true, "sizes": null, "offers": node.offers_for(p.key).len(),
                "ord": !arcade && ord_start(p).is_some(), "tokens": if arcade { None } else { arcade_ledger::tokens::protocol(p).map(|x| x.0.to_uppercase()) },
-               "dunes": p.key == "doge", "dogefeed": arcade_ledger::dproto::start_of(p).is_some(), "runes": p.key == "btc", "queued": queued_at(node, p.key),
+               "dunes": p.key == "doge", "cashtokens": arcade_ledger::cashtokens::runs_on(p), "dogefeed": arcade_ledger::dproto::start_of(p).is_some(), "runes": p.key == "btc", "queued": queued_at(node, p.key),
                "confirms": if arcade { Value::Null } else { confirms_row(p) }, "init_install": init_install, "init_why_not": init_why_not, "init_auto": init_auto})
     };
     let mut rows: Vec<Value> = ALL_CHAINS.iter().map(|p| row(p, false)).chain(crate::arcsvc::defined().map(|p| row(p, true))).collect();
@@ -2002,7 +2010,7 @@ pub fn list(node: &Node) -> Value {
             json!({"key": p.key, "name": p.name, "installed": st["installed"], "home": st["home"], "mode": st["mode"],
                    "indexes": st["indexes"], "overall": st["overall"], "state": st["state"],
                    "ord": ord_start(p).is_some(), "tokens": arcade_ledger::tokens::protocol(p).map(|x| x.0.to_uppercase()),
-                   "dunes": p.key == "doge", "dogefeed": arcade_ledger::dproto::start_of(p).is_some(), "runes": p.key == "btc", "sizes": crate::sizes::for_chain(node, p.key),
+                   "dunes": p.key == "doge", "cashtokens": arcade_ledger::cashtokens::runs_on(p), "dogefeed": arcade_ledger::dproto::start_of(p).is_some(), "runes": p.key == "btc", "sizes": crate::sizes::for_chain(node, p.key),
                    "init_install": init_install, "init_why_not": init_why_not, "init_auto": init_auto,
                    "offers": node.offers_for(p.key).len(), "confirms": confirms_row(p),
                    "borrowed": st["borrowed"] == true, "lenders": st["lenders"], "tip": st["tip"], "floor": st["floor"], "mismatch": st["mismatch"],

@@ -47,6 +47,8 @@ pub fn fee_policy(p: &ChainParams) -> FeePolicy {
         // around), used for inscriptions only when no estimate comes back (an installed chain's own pool, [`pool_rate`];
         // a borrowed one's lenders, crate::borrow::fee_rate).
         "btc" | "btctest" => FeePolicy { fallback_per_kb: 20_000, floor_per_kb: 1_000, dust: 546 },
+        // Bitcoin Cash Node 29: minimum relay fee 1,000 sat/kB (1 sat a byte), dust 546 sat for a P2PKH output.
+        "bch" | "bchtest" | "bchchip" => FeePolicy { fallback_per_kb: 1_000, floor_per_kb: 1_000, dust: 546 },
         _ => FeePolicy { fallback_per_kb: 20_000, floor_per_kb: 1_000, dust: 1_000 },
     }
 }

@@ -144,6 +144,9 @@ impl BlockSource for Src {
         let r = self.repeat.max(1);
         Ok(self.headers[from..].iter().take(2000 / r).flat_map(|h| std::iter::repeat_n(HeaderEntry { header: *h, auxpow: None }, r)).collect())
     }
+    fn headers_after(&mut self, at: &Hash256) -> Result<Vec<HeaderEntry>, String> {
+        self.get_headers(&[*at])
+    }
     fn get_blocks(&mut self, hashes: &[Hash256]) -> Result<Vec<Vec<u8>>, String> {
         self.asked += hashes.len();
         hashes
@@ -754,6 +757,32 @@ fn a_source_feeding_a_low_work_branch_is_left_out_of_the_headers_round() {
     let ag = round(&db, p, &mut [("l", &mut l), ("a", &mut a)]);
     assert_eq!(ag.best, good[40].hash());
     assert!(!ag.differ.iter().any(|x| x.contains("less work")), "{:?}", ag.differ);
+}
+
+/// Bitcoin Cash testnet4 and chipnet: a headers round asks each source for the block at the split. The round's own
+/// locator took that question's place, and every source that had the block was refused (testnet4's install stood at
+/// 114,000).
+#[test]
+fn a_headers_round_asks_a_source_for_the_block_at_a_split() {
+    let blocks = chain(30);
+    let p = params(&blocks[0], |_| {});
+    let d = tmpdir();
+    let db = open(d.path());
+    // Our headers end under the split at 20; the source has the whole chain.
+    begin(&db, p, &mut Src::new(&blocks[..11]));
+    round(&db, p, &mut [("a", &mut Src::new(&blocks[..11]))]);
+    assert_eq!(db.best_header(p.chain_no).unwrap(), Some(blocks[10].hash()));
+    let mut src = Src::new(&blocks);
+    let back = [blocks[5].hash()];
+    let ask = |src: &mut Src, pin: Hash256| {
+        let mut loc = Located { inner: src, db: &db, c: p.chain_no, back: &back, p, last: None, bytes: 0 };
+        // Its ordinary question goes on from our best header, whatever it is asked with.
+        assert_eq!(loc.get_headers(&[pin]).unwrap()[0].header.hash(), blocks[11].hash());
+        Syncer::new(&db, p).check_network_at(&mut loc, 20, pin)
+    };
+    assert!(ask(&mut src, blocks[20].hash()).is_ok(), "it has the block");
+    let e = ask(&mut src, Hash256([7; 32])).unwrap_err().to_string();
+    assert!(e.contains("another network with the same genesis"), "{e}");
 }
 
 #[test]
@@ -1431,4 +1460,95 @@ fn the_time_of_fetching_headers_is_split_and_taken() {
     assert!(t.batches >= 1 && t.check > std::time::Duration::ZERO && t.write > std::time::Duration::ZERO, "{t:?}");
     assert!(t.text().starts_with("asking the sources "), "{}", t.text());
     assert_eq!(crate::sync::header_times_take(p.chain_no), crate::sync::HeaderTimes::default());
+}
+
+/// A transaction spending `inputs`, paying `outputs` (value, script).
+fn pay(inputs: &[(Hash256, u32)], outputs: &[(u64, Vec<u8>)]) -> Tx {
+    let mut o = 2i32.to_le_bytes().to_vec();
+    write_varint(&mut o, inputs.len() as u64);
+    for (t, v) in inputs {
+        o.extend_from_slice(&t.0);
+        o.extend_from_slice(&v.to_le_bytes());
+        write_varint(&mut o, 0);
+        o.extend_from_slice(&u32::MAX.to_le_bytes());
+    }
+    write_varint(&mut o, outputs.len() as u64);
+    for (v, s) in outputs {
+        o.extend_from_slice(&v.to_le_bytes());
+        write_varint(&mut o, s.len() as u64);
+        o.extend_from_slice(s);
+    }
+    o.extend_from_slice(&0u32.to_le_bytes());
+    Tx::parse(&o).unwrap()
+}
+
+/// Bitcoin Cash (CTOR): a block may spend a coin made further down it, and token coins carry a prefix before their
+/// locking script. Every way the init build derives the coin set (in memory, the sorted join from the first block or
+/// part way, the older derivation in memory and on disk) and the address build after it give the tables a block-by-
+/// block sync gives (connect_one: outputs first, addresses by the locking script).
+#[test]
+fn a_bitcoin_cash_init_install_ends_as_a_normal_sync() {
+    use arcade_chain::cashtoken::{wrap, Token};
+    let t = Token { category: [9; 32], bitfield: 0x10, commitment: vec![], amount: 77 };
+    let g = mine(Hash256::ZERO, &[coinbase(0, None, false)], 0);
+    let p = {
+        let p = ruled(&g, |_, _| 1_000_000);
+        let mut q = p.clone();
+        q.format = Format::BITCOIN_CASH;
+        &*Box::leak(Box::new(q))
+    };
+    let c = p.chain_no;
+    let cbs: Vec<Tx> = (1..=10).map(|h| coinbase(h + 100, None, false)).collect();
+    // Block 3: B spends A, which comes after it. A pays a token coin.
+    let a = pay(&[(cbs[0].txid, 0)], &[(45, wrap(&t, &[0x51, 0x54]))]);
+    let b = pay(&[(a.txid, 0)], &[(40, vec![0x51, 0x55])]);
+    // Block 4: a token burned to OP_RETURN (no coin) and a token coin.
+    let cc = pay(&[(cbs[1].txid, 0)], &[(0, wrap(&t, &[0x6a])), (30, wrap(&t, &[0x51, 0x53]))]);
+    // Block 6: E spends D, which spends the token coin; both after the coinbase, E first.
+    let d = pay(&[(cc.txid, 1)], &[(25, vec![0x51, 0x56])]);
+    let e = pay(&[(d.txid, 0)], &[(20, vec![0x51, 0x57])]);
+    let mut blocks = vec![g.clone()];
+    for h in 1..=10u32 {
+        let mut txs = vec![cbs[h as usize - 1].clone()];
+        match h {
+            3 => txs.extend([b.clone(), a.clone()]),
+            4 => txs.push(cc.clone()),
+            6 => txs.extend([e.clone(), d.clone()]),
+            _ => {}
+        }
+        let prev = blocks.last().unwrap().hash();
+        blocks.push(mine(prev, &txs, h));
+    }
+    let dd = tmpdir();
+    let r = reference(dd.path(), p, &blocks);
+    // The reference itself: the token coin and its spend are its locking script's.
+    assert_eq!(r.balance_for_script(c, &[0x51, 0x53]).unwrap(), 0, "spent");
+    assert_eq!(r.history_for_script(c, &[0x51, 0x53]).unwrap().len(), 2, "made and spent");
+    assert_eq!(r.balance_for_script(c, &[0x51, 0x57]).unwrap(), 20);
+    assert!(r.coin(p, &arcade_chain::OutPoint { txid: cc.txid, vout: 0 }).unwrap().is_none(), "burned: no coin");
+    let addr_tables = |db: &ChainDb| [SCRIPT_HIST, BY_SCRIPT, SPENDS].map(|t| table(db, t));
+    // (one pass, join, coin budget, the address build's extract from the one pass)
+    for (one, join, budget, extract) in [(true, true, usize::MAX, false), (true, true, usize::MAX, true), (true, true, 0, false), (true, true, 300, false), (true, false, 0, false), (false, true, usize::MAX, false), (false, true, 0, false)] {
+        let what = format!("one pass {one}, join {join}, budget {budget}, extract {extract}");
+        let dir = dd.path().join(what.replace([' ', ','], "_"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = open(&dir);
+        db.set_init_one_pass(one);
+        db.set_init_join(join);
+        let ixtmp = dir.join("ixtmp");
+        if extract {
+            db.set_ix_one_pass(c, Some(ixtmp.clone()));
+        }
+        stored_all(&db, p, &blocks);
+        let built = build_with(&db, p, &dir.join("tmp"), 2, budget).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!((built.height, built.refetch), (8, 0), "{what}");
+        if budget != 300 {
+            assert_eq!(built.on_disk, budget != usize::MAX, "{what}: {:?}", built.timing);
+        }
+        assert_eq!(built.rules.as_ref().map(|r| r.broken_count), Some(0), "{what}");
+        finish_normally(&db, p, &mut Src::new(&blocks));
+        same_as(&db, &r, &what);
+        assert!(db.build_addresses(p, &ixtmp, &AtomicBool::new(false), &mut |_| {}).unwrap(), "{what}");
+        assert!(addr_tables(&db) == addr_tables(&r), "address tables, {what}");
+    }
 }

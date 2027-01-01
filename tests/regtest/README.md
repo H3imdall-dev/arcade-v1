@@ -219,3 +219,13 @@ unshare -Urn sh -c 'ip link set lo up; python3 tests/regtest/upgradenet.py targe
 ```
 
 It prints `RESULT: PASS` (exit 0) or the failed steps. It takes about 7 minutes.
+
+## Rules version 15: Bitcoin Cash sealed, paid and borrowed (`bchnet.py`)
+
+Three arcades on a closed ARCADE chain with rules version 15 from height 400, and the real Bitcoin Cash testnet4. A takes
+it from its own nodes; then the network is taken away. Before 400 the Earn switch is refused ("not paid on this network").
+B installs the chain with A as its only source, both seal it, B's sealed copies register and B is paid; C never installs
+it and reads a block, a transaction and an address of it through a lender. It needs a way out at first, so it runs in a
+container (or namespace) whose network is removed when it prints `TAKE THE NETWORK AWAY`; it waits for that.
+
+It prints `RESULT: PASS` (exit 0) or the failed steps.

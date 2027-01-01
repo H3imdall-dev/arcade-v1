@@ -116,6 +116,7 @@ mod richlist;
 mod tokensend;
 mod dunemint;
 mod dunesend;
+mod ctoksend;
 mod meshview;
 mod mempoolshare;
 mod chainlimit;

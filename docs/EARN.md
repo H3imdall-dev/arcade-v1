@@ -173,17 +173,21 @@ arcade writes.
 ### Chains
 
 Only the network's **listed** chains (`params.rs`, `Net::listed_at`: `listed`, plus `listed_v4` from the rules version 4
-height; adding one is a rules version):
+height and `listed_v15` from the rules version 15 height; adding one is a rules version):
 
 | Network | Listed |
 |---|---|
-| Testnet (`arctest`) | arctest, pep, peptest, doge, dgb, dgbtest, flop, wjk, kot, ltc, ltctest, btc; **from rules version 4** also shic, bel, lky, jkc |
+| Testnet (`arctest`) | arctest, pep, peptest, doge, dgb, dgbtest, flop, wjk, kot, ltc, ltctest, btc; **from rules version 4** also shic, bel, lky, jkc; **from rules version 15** also bch, bchtest |
 | Mainnet (`arc`) | arc, pep, peptest, doge, dgb, flop, wjk, kot, ltc, btc |
 
 Shibacoin (shic), Bellscoin (bel), Luckycoin (lky) and Junkcoin (jkc) are paid on the **testnet from the rules version 4
 height** (issue #6): before it their Earn ARCADE line says "not paid on this network" instead of a switch that reads on,
 and at it the line flips (it reads the next block's height), segments of them are offered, sealed and can earn. On
 mainnet they are not paid. The ARCADE chain itself is always sealed while it runs here; it has no switch.
+
+Bitcoin Cash (bch) and its testnet4 (bchtest) are paid on the **testnet from the rules version 15 height**
+(`RULES_V15_HEIGHT`) in the same way: their blocks and the coins each block spends. Their CashTokens index has no journal
+family, so it isn't paid. Chipnet (bchchip) is not listed, and mainnet lists none of the three.
 
 ### Families
 

@@ -470,7 +470,7 @@ impl ChainDb {
                 for k in &page {
                     rep.read += 1;
                     rep.read_amount += k.value as u128;
-                    if is_unspendable(k.value, &k.script) {
+                    if is_unspendable_on(params, k.value, &k.script) {
                         continue;
                     }
                     let (b, p) = crate::db::locate(r, params, &k.txid)?
@@ -791,7 +791,7 @@ impl ChainDb {
                         let v = r.get(OUTPUTS, k)?.ok_or_else(|| err("coin vanished"))?;
                         let (b, p, vout) = (be_u32(k, 2), be_u32(k, 6), be_u32(k, 10));
                         if let Ok(coin) = decode_coin(r, params, b, p, vout, &v) {
-                            by_script.push(&k_by_script(c, &script_id(&coin.script), b, p, vout), &[])?;
+                            by_script.push(&k_by_script(c, &script_id(addr_script(params, &coin.script)), b, p, vout), &[])?;
                         }
                     }
                     Ok(())
@@ -948,7 +948,7 @@ impl Anchor {
     fn coin<R: Rd>(&mut self, r: &R, params: &ChainParams, b: u32, p: u32, vout: u32, height: u32, value: u64, script: &[u8]) -> Result<Vec<u8>> {
         let c = params.chain_no;
         let bad = |why: &str| err(format!("the coin at height {height}, transaction {p}, output {vout}: {why}; the coin set is refused"));
-        if is_unspendable(value, script) {
+        if is_unspendable_on(params, value, script) {
             return Err(bad("an output that can never be spent is no coin"));
         }
         if self.last.as_ref().is_none_or(|(lb, lp, _)| (*lb, *lp) != (b, p)) {
@@ -1021,36 +1021,19 @@ impl Replay {
                     let b = be_u32(&hv, 32);
                     let rows: Vec<(u32, Vec<u8>)> = r.scan_prefix(BLOCK_TX, &k_block(c, b))?.into_iter().map(|(k, raw)| (be_u32(&k, k.len() - 4), raw)).collect();
                     // A pruned block's from its sealed copy, or fetched and checked against our header.
-                    for (p, raw) in db.block_bodies(params, b, rows)? {
-                        let tx = Tx::parse_with(&raw, &params.format).map_err(err)?;
-                        if !tx.is_coinbase() {
-                            for i in &tx.inputs {
-                                let pos = crate::db::locate(r, params, &i.prevout.txid)?;
-                                let removed = pos.and_then(|(pb, pp)| {
-                                    let mut key = [0u8; 12];
-                                    key[..4].copy_from_slice(&pb.to_be_bytes());
-                                    key[4..8].copy_from_slice(&pp.to_be_bytes());
-                                    key[8..].copy_from_slice(&i.prevout.vout.to_be_bytes());
-                                    self.coins.remove(&key)
-                                });
-                                match removed {
-                                    Some(v) => self.bytes = self.bytes.saturating_sub(v.len() + 80),
-                                    None => self.missing += 1,
-                                }
-                            }
+                    let txs: Vec<(u32, Tx)> = db.block_bodies(params, b, rows)?.into_iter().map(|(p, raw)| Ok((p, Tx::parse_with(&raw, &params.format).map_err(err)?))).collect::<Result<_>>()?;
+                    // Bitcoin Cash (CTOR): every output of the block first, then the spends (as connect_one).
+                    if params.format.cash {
+                        for (p, tx) in &txs {
+                            self.make(params, h, b, *p, tx);
                         }
-                        let coinbase = tx.is_coinbase() || tx.is_coinstake();
-                        for (vout, o) in tx.outputs.iter().enumerate() {
-                            if is_unspendable(o.value, &o.script_pubkey) {
-                                continue;
-                            }
-                            let mut key = [0u8; 12];
-                            key[..4].copy_from_slice(&b.to_be_bytes());
-                            key[4..8].copy_from_slice(&p.to_be_bytes());
-                            key[8..].copy_from_slice(&(vout as u32).to_be_bytes());
-                            let v = encode_coin(o.value, h, coinbase, &o.script_pubkey);
-                            self.bytes += v.len() + 80;
-                            self.coins.insert(key, v);
+                        for (_, tx) in &txs {
+                            self.spend(r, params, tx)?;
+                        }
+                    } else {
+                        for (p, tx) in &txs {
+                            self.spend(r, params, tx)?;
+                            self.make(params, h, b, *p, tx);
                         }
                     }
                 }
@@ -1063,6 +1046,45 @@ impl Replay {
             }
         }
         Ok(true)
+    }
+
+    /// A transaction's inputs: each takes its coin out of the set (or counts as missing).
+    fn spend<R: Rd>(&mut self, r: &R, params: &ChainParams, tx: &Tx) -> Result<()> {
+        if tx.is_coinbase() {
+            return Ok(());
+        }
+        for i in &tx.inputs {
+            let pos = crate::db::locate(r, params, &i.prevout.txid)?;
+            let removed = pos.and_then(|(pb, pp)| {
+                let mut key = [0u8; 12];
+                key[..4].copy_from_slice(&pb.to_be_bytes());
+                key[4..8].copy_from_slice(&pp.to_be_bytes());
+                key[8..].copy_from_slice(&i.prevout.vout.to_be_bytes());
+                self.coins.remove(&key)
+            });
+            match removed {
+                Some(v) => self.bytes = self.bytes.saturating_sub(v.len() + 80),
+                None => self.missing += 1,
+            }
+        }
+        Ok(())
+    }
+
+    /// A transaction's outputs (at height `h`, block number `b`, position `p`) into the set.
+    fn make(&mut self, params: &ChainParams, h: u32, b: u32, p: u32, tx: &Tx) {
+        let coinbase = tx.is_coinbase() || tx.is_coinstake();
+        for (vout, o) in tx.outputs.iter().enumerate() {
+            if is_unspendable_on(params, o.value, &o.script_pubkey) {
+                continue;
+            }
+            let mut key = [0u8; 12];
+            key[..4].copy_from_slice(&b.to_be_bytes());
+            key[4..8].copy_from_slice(&p.to_be_bytes());
+            key[8..].copy_from_slice(&(vout as u32).to_be_bytes());
+            let v = encode_coin(o.value, h, coinbase, &o.script_pubkey);
+            self.bytes += v.len() + 80;
+            self.coins.insert(key, v);
+        }
     }
 
     /// The derived set as OUTPUTS rows, in key order.
@@ -1088,16 +1110,19 @@ pub struct DiskReplay {
     spent: Sorter,
     pub height: u32,
     missing: u64,
+    /// Bitcoin Cash (CTOR): a coin may be spent by any transaction of the block that made it.
+    outputs_first: bool,
 }
 
 impl DiskReplay {
     pub fn new(tmp: &Path, c: u16) -> Result<DiskReplay> {
-        Ok(DiskReplay { made: Sorter::new(tmp, &format!("made-{c}"))?, spent: Sorter::new(tmp, &format!("spent-{c}"))?, height: 0, missing: 0 })
+        Ok(DiskReplay { made: Sorter::new(tmp, &format!("made-{c}"))?, spent: Sorter::new(tmp, &format!("spent-{c}"))?, height: 0, missing: 0, outputs_first: false })
     }
 
     /// Read blocks height+1..=to (main chain).
     pub fn advance(&mut self, db: &ChainDb, params: &ChainParams, to: u32, stop: &AtomicBool, note: Note) -> Result<()> {
         let c = params.chain_no;
+        self.outputs_first = params.format.cash;
         while self.height < to {
             if stop.load(Ordering::Relaxed) {
                 return Err(err("stopped"));
@@ -1115,7 +1140,8 @@ impl DiskReplay {
                         if !tx.is_coinbase() {
                             for i in &tx.inputs {
                                 // Where it is spent: height and position, so a spend of an output a later
-                                // transaction of the same block makes is no spend (as Replay, as Core).
+                                // transaction of the same block makes is no spend (as Replay, as Core; on
+                                // Bitcoin Cash it is, `outputs_first`).
                                 let mut at = h.to_be_bytes().to_vec();
                                 at.extend_from_slice(&p.to_be_bytes());
                                 match crate::db::locate(r, params, &i.prevout.txid)? {
@@ -1126,7 +1152,7 @@ impl DiskReplay {
                         }
                         let coinbase = tx.is_coinbase() || tx.is_coinstake();
                         for (vout, o) in tx.outputs.iter().enumerate() {
-                            if is_unspendable(o.value, &o.script_pubkey) {
+                            if is_unspendable_on(params, o.value, &o.script_pubkey) {
                                 continue;
                             }
                             let mut v = h.to_be_bytes().to_vec();
@@ -1148,7 +1174,7 @@ impl DiskReplay {
     pub fn finish(self) -> Result<DiskRows> {
         let mut spent = self.spent.finish()?;
         let next_spend = spent.next_kv()?.map(|(k, v)| (k, at_of(&v)));
-        Ok(DiskRows { made: self.made.finish()?, spent, next_spend, missing: self.missing })
+        Ok(DiskRows { made: self.made.finish()?, spent, next_spend, missing: self.missing, outputs_first: self.outputs_first })
     }
 }
 
@@ -1166,6 +1192,7 @@ pub struct DiskRows {
     /// Inputs that spent a coin not made before them (a broken chain: never expected); complete
     /// once `next_kv` returned None.
     pub missing: u64,
+    outputs_first: bool,
 }
 
 impl DiskRows {
@@ -1189,8 +1216,9 @@ impl DiskRows {
                 match sk.as_slice().cmp(k.as_slice()) {
                     std::cmp::Ordering::Greater => break,
                     // Spent once, by a transaction after the one that made it (a later block, or
-                    // later in the same block); any other spend of it finds nothing (as Replay).
-                    std::cmp::Ordering::Equal if !spent && *at > made_at => spent = true,
+                    // later in the same block; on Bitcoin Cash any other one of the same block);
+                    // any other spend of it finds nothing (as Replay).
+                    std::cmp::Ordering::Equal if !spent && (*at > made_at || self.outputs_first && at.0 == made_at.0 && *at != made_at) => spent = true,
                     _ => self.missing += 1,
                 }
                 self.pull()?;

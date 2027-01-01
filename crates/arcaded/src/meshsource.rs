@@ -43,6 +43,10 @@ impl BlockSource for MeshSource {
         parse_headers(&data, &self.format).map_err(|e| e.to_string())
     }
 
+    fn headers_after(&mut self, at: &Hash256) -> Result<Vec<HeaderEntry>, String> {
+        self.get_headers(&[*at])
+    }
+
     fn get_blocks(&mut self, hashes: &[Hash256]) -> Result<Vec<Vec<u8>>, String> {
         let mut out = Vec::with_capacity(hashes.len());
         for chunk in hashes.chunks(bk::MAX_BLOCKS) {

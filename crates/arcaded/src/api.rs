@@ -1545,6 +1545,10 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "token20.sends" => Ok(crate::tokensend::t20_sends(node)),
         "dunes.send" => crate::dunesend::send_req(node, req),
         "dunes.sends" => crate::dunesend::sends(node, req),
+        // CashTokens (Bitcoin Cash) from this wallet (ctoksend.rs).
+        "cashtokens.balances" => crate::ctoksend::balances(node, req),
+        "cashtokens.send" => crate::ctoksend::send(node, req),
+        "cashtokens.genesis" => crate::ctoksend::genesis(node, req),
         "dunes.name_check" => crate::dunemint::name_check(node, req),
         "dunes.etch" => crate::dunemint::etch(node, req),
         "dunes.mint" => crate::dunemint::mint(node, req),

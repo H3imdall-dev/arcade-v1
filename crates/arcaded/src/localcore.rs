@@ -289,6 +289,14 @@ pub fn probe(p: &ChainParams, addr: &str) -> Result<Value, String> {
         Some(h) if h.header.prev != first => return Err(format!("the Core at {addr} answers with the headers of another chain, not {}'s", p.name)),
         _ => {}
     }
+    // A network with this one's genesis and magic too (Bitcoin Cash chipnet and testnet4): past their split the Core
+    // must have this chain's block there.
+    if let Some((at, pin)) = p.fork_pin().filter(|(at, _)| peer.version.start_height > *at as i32) {
+        let after = peer.get_headers(&[pin]).map_err(|e| wait(e.to_string()))?;
+        if after.first().is_some_and(|h| h.header.prev != pin) {
+            return Err(format!("the Core at {addr} is on another network with {}'s genesis: it doesn't have its block {at}", p.name));
+        }
+    }
     Ok(json!({"addr": addr, "agent": peer.version.user_agent, "height": peer.version.start_height.max(0)}))
 }
 

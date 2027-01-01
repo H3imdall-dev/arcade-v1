@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 arcade-chain = { version = "0.1.0", path = "../arcade-chain" }
+arcade-bchvm = { version = "0.1.0", path = "../arcade-bchvm" }
 arcade-store = { version = "0.1.0", path = "../arcade-store" }
 bitcoinconsensus = "0.106.0"
 hex = "0.4.3"

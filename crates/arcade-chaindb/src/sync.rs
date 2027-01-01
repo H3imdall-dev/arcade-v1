@@ -42,12 +42,24 @@ pub enum SyncError {
 
 pub type Result<T> = std::result::Result<T, SyncError>;
 
+/// Whether headers asked for after `pin` show the source has it ([`Syncer::check_network`]): the first is its child,
+/// or there are none (it is the source's tip, or nothing was said).
+fn answers_from(entries: &[HeaderEntry], pin: &Hash256) -> bool {
+    entries.first().is_none_or(|e| e.header.prev == *pin)
+}
+
 /// Where headers and blocks come from: a coin P2P peer or an arcade on the mesh.
 /// Everything a source returns is checked the same way, so no source is trusted.
 pub trait BlockSource {
     fn get_headers(&mut self, locator: &[Hash256]) -> std::result::Result<Vec<HeaderEntry>, String>;
     fn get_blocks(&mut self, hashes: &[Hash256]) -> std::result::Result<Vec<Vec<u8>>, String>;
     fn describe(&self) -> String;
+    /// Headers after the block `at` and no other question ([`Syncer::check_network`]): unlike `get_headers`, which a
+    /// wrapper may ask with a locator of its own or answer from what it fetched ahead, this goes to the source as it is.
+    /// Empty (the default: a source that can't be asked): it settles nothing.
+    fn headers_after(&mut self, _at: &Hash256) -> std::result::Result<Vec<HeaderEntry>, String> {
+        Ok(vec![])
+    }
     /// [`BlockSource::get_blocks`], refused once the blocks pass `max_bytes` in all (the error
     /// then contains [`OVER_BYTE_LIMIT`]). A P2P peer stops reading there; other sources
     /// (their answers bounded by their own frame limits) are checked once they answered.
@@ -70,6 +82,9 @@ pub use arcade_chain::p2p::OVER_BYTE_LIMIT;
 impl BlockSource for Peer {
     fn get_headers(&mut self, locator: &[Hash256]) -> std::result::Result<Vec<HeaderEntry>, String> {
         Peer::get_headers(self, locator).map_err(|e| e.to_string())
+    }
+    fn headers_after(&mut self, at: &Hash256) -> std::result::Result<Vec<HeaderEntry>, String> {
+        Peer::get_headers(self, &[*at]).map_err(|e| e.to_string())
     }
     fn get_blocks(&mut self, hashes: &[Hash256]) -> std::result::Result<Vec<Vec<u8>>, String> {
         Peer::get_blocks(self, hashes).map_err(|e| e.to_string())
@@ -108,6 +123,8 @@ pub struct Syncer<'a> {
     asert_checked: std::cell::Cell<bool>,
     /// The headers and stake rows stored by an older release were gone over (crate::powagain).
     pow_again_checked: std::cell::Cell<bool>,
+    /// The source last shown to be on this chain's network ([`Syncer::check_network`]).
+    net_ok: std::cell::RefCell<String>,
 }
 
 /// The deepest reorg taken onto a branch none of whose headers has a checked proof of work
@@ -202,7 +219,44 @@ impl<'a> Syncer<'a> {
             asert_last: Default::default(),
             asert_checked: Default::default(),
             pow_again_checked: Default::default(),
+            net_ok: Default::default(),
         }
+    }
+
+    /// For a chain that shares its genesis and network magic with another (Bitcoin Cash chipnet and testnet4,
+    /// [`ChainParams::fork_pin`]): whether `peer` is on this one, asked once per source once our headers come near the
+    /// split (under it the two are one chain, and any source serves). It is asked for the headers after this chain's
+    /// block at the split: a source that has it answers with its child; one of the other network, or not that far
+    /// yet, with the headers after genesis, and is refused as having sent a bad header (the daemon rests it). An
+    /// error or no headers settles nothing: the checkpoint at the split still refuses the other network's headers.
+    pub fn check_network(&self, peer: &mut dyn BlockSource) -> Result<()> {
+        match self.params.fork_pin() {
+            Some((at, pin)) => self.check_network_at(peer, at, pin),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Syncer::check_network`] with the block to ask for.
+    pub(crate) fn check_network_at(&self, peer: &mut dyn BlockSource, at: u32, pin: Hash256) -> Result<()> {
+        let c = self.c();
+        let best = match self.db.best_header(c)? {
+            Some(b) => self.db.header(c, &b)?.map(|r| r.height).unwrap_or(0),
+            None => 0,
+        };
+        let who = peer.describe();
+        if best.saturating_add(2000) < at || *self.net_ok.borrow() == who {
+            return Ok(());
+        }
+        if let Ok(entries) = peer.headers_after(&pin) {
+            if !answers_from(&entries, &pin) {
+                return Err(SyncError::BadHeader {
+                    height: at,
+                    why: format!("{who} doesn't have {}'s block {pin} at {at}: another network with the same genesis, or not that far yet", self.params.name),
+                });
+            }
+        }
+        *self.net_ok.borrow_mut() = who;
+        Ok(())
     }
 
     fn c(&self) -> u16 {
@@ -275,6 +329,7 @@ impl<'a> Syncer<'a> {
             self.db.pow_again_recheck(self.params)?;
             self.pow_again_checked.set(true);
         }
+        self.check_network(peer)?;
         let t0 = std::time::Instant::now();
         let entries = peer.get_headers(&self.locator()?).map_err(SyncError::Source)?;
         let t1 = std::time::Instant::now();
@@ -786,6 +841,25 @@ mod tests {
         }
         fn describe(&self) -> String {
             "test".into()
+        }
+    }
+
+    /// Chipnet and testnet4: a source is asked for the block after the split only near it, and refused when it
+    /// answers from genesis.
+    #[test]
+    fn a_source_of_the_other_network_is_told_apart() {
+        use arcade_chain::params::{BITCOIN_CASH_CHIP, BITCOIN_CASH_TEST};
+        let pin = BITCOIN_CASH_CHIP.fork_pin().unwrap().1;
+        let h = |prev: Hash256| HeaderEntry { header: Header { version: 1, prev, merkle_root: Hash256::ZERO, time: 0, bits: 0, nonce: 0 }, auxpow: None };
+        assert!(answers_from(&[h(pin)], &pin));
+        assert!(answers_from(&[], &pin));
+        assert!(!answers_from(&[h(BITCOIN_CASH_CHIP.genesis_hash())], &pin));
+        // Far under the split nothing is asked: any source of the shared chain serves.
+        let (_dir, db) = open();
+        for p in [&BITCOIN_CASH_CHIP, &BITCOIN_CASH_TEST] {
+            let s = Syncer::new(&db, p);
+            let mut src = Src { headers: vec![], blocks: HashMap::new() };
+            assert!(s.check_network(&mut src).is_ok());
         }
     }
 

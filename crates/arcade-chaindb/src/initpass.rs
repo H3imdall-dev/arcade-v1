@@ -33,7 +33,7 @@
 //! coins from the feed.
 
 use crate::coreimport::Sorted;
-use crate::db::{is_unspendable, raw_block_at, ChainDb};
+use crate::db::{is_unspendable_on, raw_block_at, ChainDb};
 use crate::ixinit::{rec, Buf, Runs};
 use crate::rules::{Report, Spent};
 use crate::schema::*;
@@ -186,8 +186,8 @@ fn spent_of(v: &[u8], pegout: bool) -> Spent<'_> {
 /// The coin set in memory at block `at`, written to the join's runs (crate::initjoin): each
 /// transaction with coins left by its txid, an older copy of a txid made again straight into the
 /// coin set (nothing can spend it). The memory goes back once it is written.
-fn spill(dir: &Path, c: u16, at: u32, set: CoinSet) -> Result<crate::initjoin::Emit> {
-    let mut e = crate::initjoin::Emit::new(dir, c, at)?;
+fn spill(dir: &Path, c: u16, at: u32, set: CoinSet, outputs_first: bool) -> Result<crate::initjoin::Emit> {
+    let mut e = crate::initjoin::Emit::new(dir, c, at, outputs_first)?;
     set.for_each(&mut |x| if x.kept { e.kept(x.b, x.p, x.vout, x.full) } else { e.output(x.txid, x.vout, x.height, x.b, x.p, x.hogex, x.full) })?;
     Ok(e)
 }
@@ -367,7 +367,7 @@ impl ChainDb {
                         }
                         let coinbase = tx.is_coinbase() || tx.is_coinstake();
                         for (vout, o) in tx.outputs.iter().enumerate() {
-                            if !is_unspendable(o.value, &o.script_pubkey) {
+                            if !is_unspendable_on(params, o.value, &o.script_pubkey) {
                                 e.output(&tx.txid.0, vout as u32, h, b, p, tx.hogex, &full_coin(o.value, h, coinbase, &o.script_pubkey))?;
                             }
                         }
@@ -402,6 +402,23 @@ impl ChainDb {
                 let mut spent: Vec<Vec<(Box<[u8]>, bool)>> = Vec::with_capacity(if check_it { blk.txs.len() } else { 0 });
                 let mut lacks = false;
                 set.block(b, h);
+                // A transaction's outputs into the set. A txid made again (BIP30) takes over: the older copy's
+                // coins stay, unspendable.
+                let make = |set: &mut CoinSet, p: usize, tx: &arcade_chain::Tx| -> Result<()> {
+                    for (vout, o) in tx.outputs.iter().enumerate() {
+                        if !is_unspendable_on(params, o.value, &o.script_pubkey) {
+                            set.push_coin(vout as u32, o.value, &o.script_pubkey);
+                        }
+                    }
+                    set.finish_tx(&tx.txid.0, b, p as u32, tx.hogex, tx.is_coinbase() || tx.is_coinstake())
+                };
+                // Bitcoin Cash (CTOR): every output of the block first, then the spends (as connect_one).
+                let outputs_first = params.format.cash;
+                if outputs_first {
+                    for (p, tx) in blk.txs.iter().enumerate() {
+                        make(&mut set, p, tx)?;
+                    }
+                }
                 for (p, tx) in blk.txs.iter().enumerate() {
                     let mut sv = Vec::new();
                     if !tx.is_coinbase() {
@@ -422,13 +439,9 @@ impl ChainDb {
                     if check_it {
                         spent.push(sv);
                     }
-                    // A txid made again (BIP30) takes over: the older copy's coins stay, unspendable.
-                    for (vout, o) in tx.outputs.iter().enumerate() {
-                        if !is_unspendable(o.value, &o.script_pubkey) {
-                            set.push_coin(vout as u32, o.value, &o.script_pubkey);
-                        }
+                    if !outputs_first {
+                        make(&mut set, p, tx)?;
                     }
-                    set.finish_tx(&tx.txid.0, b, p as u32, tx.hogex, tx.is_coinbase() || tx.is_coinstake())?;
                 }
                 if check_it {
                     let mut k = checks.lock().unwrap();
@@ -453,7 +466,7 @@ impl ChainDb {
                     over = Some(h);
                     if let (Some(dir), true) = (&plan.join, plan.coins) {
                         note(format!("the coin set is over its memory budget (ARCADE_INIT_COINS_MB) at block {h}: it goes on in sorted runs"));
-                        emit = Some(spill(dir, c, h, std::mem::take(&mut set))?);
+                        emit = Some(spill(dir, c, h, std::mem::take(&mut set), params.format.cash)?);
                         crate::initprog::spill(c, u64::from(to - h), u64::from(to + 1 - from));
                         continue;
                     }

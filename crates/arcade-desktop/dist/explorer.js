@@ -5,14 +5,14 @@
   const coinEl = (c) => coinLogo(c.key, c.name, "span", "coin");
   const SECTIONS = [
     ["home", "Overview"], ["blocks", "Blocks"], ["mempool", "Mempool"], ["rich", "Rich list", "addresses"], ["inscriptions", "Inscriptions", "ord"],
-    ["collections", "Collections", "collections"], ["tokens", "Tokens", "tokens|dunes"], ["names", "DNS names", "names"], ["maps", "Maps", "maps"], ["dogefeed", "DogeFeed", "dogefeed"], ["ledger", "Arcade ledger", "ledger"],
+    ["collections", "Collections", "collections"], ["tokens", "Tokens", "tokens|dunes"], ["cashtokens", "CashTokens", "cashtokens"], ["names", "DNS names", "names"], ["maps", "Maps", "maps"], ["dogefeed", "DogeFeed", "dogefeed"], ["ledger", "Arcade ledger", "ledger"],
     // Omni Layer (Litecoin testnet), from the operator's OmniLite sidecar when one is named (explorer.omni*).
     ["omni", "Omni", "omni"],
     // Runes join here (with its index key) when that index exists. Dunes (Dogecoin) are under Tokens: DRC-20 | Dunes.
   ];
   // Pages and the index each needs; a page comes online only when its index is on the chain.
-  const NEEDS = { rich: "addresses", collections: "collections", collection: "collections", inscriptions: "ord", inscription: "ord", tokens: "tokens|dunes", token: "tokens", dunes: "dunes", dune: "dunes", names: "names", name: "names", maps: "maps", map: "maps", dogefeed: "dogefeed", dfpost: "dogefeed", dfaddr: "dogefeed", ledger: "ledger", ltokens: "ledger", linscs: "ledger", ltoken: "ledger", linsc: "ledger", omni: "omni", oprop: "omni", otx: "omni", oaddr: "omni", oblock: "omni" };
-  const DETAIL_PARENT = { collection: "collections", block: "blocks", tx: "blocks", address: "home", inscription: "inscriptions", token: "tokens", dunes: "tokens", dune: "tokens", name: "names", map: "maps", dfpost: "dogefeed", dfaddr: "dogefeed", ltokens: "ledger", linscs: "ledger", ltoken: "ledger", linsc: "ledger", oprop: "omni", otx: "omni", oaddr: "omni", oblock: "omni", tag: "home", results: "home" };
+  const NEEDS = { rich: "addresses", collections: "collections", collection: "collections", inscriptions: "ord", inscription: "ord", tokens: "tokens|dunes", token: "tokens", dunes: "dunes", dune: "dunes", cashtokens: "cashtokens", ctok: "cashtokens", names: "names", name: "names", maps: "maps", map: "maps", dogefeed: "dogefeed", dfpost: "dogefeed", dfaddr: "dogefeed", ledger: "ledger", ltokens: "ledger", linscs: "ledger", ltoken: "ledger", linsc: "ledger", omni: "omni", oprop: "omni", otx: "omni", oaddr: "omni", oblock: "omni" };
+  const DETAIL_PARENT = { collection: "collections", block: "blocks", tx: "blocks", address: "home", inscription: "inscriptions", token: "tokens", dunes: "tokens", dune: "tokens", ctok: "cashtokens", name: "names", map: "maps", dfpost: "dogefeed", dfaddr: "dogefeed", ltokens: "ledger", linscs: "ledger", ltoken: "ledger", linsc: "ledger", oprop: "omni", otx: "omni", oaddr: "omni", oblock: "omni", tag: "home", results: "home" };
 
   let chains = [], chain = null, sum = null, page = "home", arg = null, seq = 0;
 
@@ -364,10 +364,12 @@
       has("names") && ["DNS names", fmt(sum.names?.[0] ?? 0), sum.names ? `json ${fmt(sum.names[1])} · doge2023 ${fmt(sum.names[2])}` : ""],
       has("maps") && ["Maps", fmt(sum.maps), "first claim wins"],
       has("dunes") && ["Dunes", fmt(sum.dunes), "etched"],
+      has("cashtokens") && ["CashTokens", fmt(sum.cashtokens), "categories"],
     ].filter(Boolean);
     const lower = [
       has("tokens") && sect(`${tok} tokens`.trim(), "tokens", tokTable(sum.tokens || [])),
       has("dunes") && sect("Dunes", "dunes", duneTable(sum.dune_rows || [])),
+      has("cashtokens") && sect("CashTokens", "cashtokens", ctokTable(sum.cashtoken_rows || [])),
       has("names") && sect("DNS names", "names", (sum.name_rows || []).length ? table([["Name"], ["Inscription", 1]], sum.name_rows.map((r) => ({ go: () => go("name", r.name), cells: [[h("span", { class: "mono" }, r.name)], [`#${fmt(r.number)}`, 1]] }))) : h("div", { class: "x-empty" }, "No DNS names claimed yet.")),
       has("maps") && sect("Maps", "maps", (sum.map_rows || []).length ? table([["Claim"], ["Inscription", 1]], sum.map_rows.map((r) => ({ go: () => go("map", r.claim), cells: [[h("span", { class: "mono" }, r.claim)], [`#${fmt(r.number)}`, 1]] }))) : h("div", { class: "x-empty" }, "No block maps claimed yet.")),
     ].filter(Boolean);
@@ -601,6 +603,81 @@
         d.turbo && ["Turbo", "yes"]]),
       tabs, body);
   }
+  // ---------- CashTokens (Bitcoin Cash: the cashtokens index) ----------
+  // A token on an output or a spent coin: its fungible amount and/or NFT, linking to its category.
+  function ctokChip(t, burned) {
+    const parts = [];
+    if (t.amount && t.amount !== "0") parts.push(`${units(t.amount, 0)} FT`);
+    if (t.nft) parts.push(`NFT ${t.nft.capability}${t.nft.commitment ? " " + short(t.nft.commitment, 8, 4) : ""}`);
+    const label = `${parts.join(" + ")} · ${short(t.category, 6, 4)}${burned ? " · burned" : ""} `;
+    return has("cashtokens") ? link(label, "ctok", t.category, "chip") : h("span", { class: "chip", title: t.category }, label);
+  }
+  const ctokName = (c) => short(c.category, 12, 8);
+  function ctokTable(list) {
+    if (!list.length) return h("div", { class: "x-empty" }, "No token categories yet.");
+    return table([["Category"], ["Block", 1], ["Supply", 1], ["Circulating", 1], ["NFTs", 1], ["Holders", 1]], list.map((c) => ({ go: () => go("ctok", c.category),
+      cells: [[h("span", { class: "mono" }, ctokName(c))], [fmt(c.genesis_height), 1], [c.ft_minted === "0" ? "—" : units(c.ft_minted, 0), 1], [c.ft_minted === "0" ? "—" : units(c.ft_circulating, 0), 1],
+        [fmt(c.nfts), 1], [fmt(c.holders), 1]] })));
+  }
+  function ctokSearch() {
+    const err = h("span", { class: "faint" });
+    const box = h("input", { type: "text", placeholder: "category id (64 hex)", "aria-label": "Find a token category" });
+    box.onkeydown = async (e) => {
+      if (e.key !== "Enter" || !box.value.trim()) return;
+      try {
+        const r = await xapi("explorer.cashtokens", { chain: chain.key, q: box.value.trim() });
+        if (r.items.length) go("ctok", r.items[0].category); else err.textContent = "No such category.";
+      } catch (x) { err.textContent = x.message; }
+    };
+    return h("div", { class: "row" }, box, " ", err);
+  }
+  async function vCashTokens() {
+    const size = 25, page = pageOf();
+    const r = await xapi("explorer.cashtokens", { chain: chain.key, offset: (page - 1) * size, n: size });
+    const lag = r.indexed_to != null && r.tip - r.indexed_to > 6 ? h("p", { class: "x-note" }, `The CashTokens index has read to block ${fmt(r.indexed_to)} of ${fmt(r.tip)}: newer tokens show as it catches up.`) : "";
+    const counts = h("p", { class: "x-note" }, `${fmt(r.outputs)} token outputs read since block ${fmt(r.start)}${r.burned_outputs ? `, ${fmt(r.burned_outputs)} of them unspendable (burned)` : ""}${r.big_commitments ? `, ${fmt(r.big_commitments)} NFT commitments over 40 bytes` : ""}.`);
+    return sect(`CashTokens · ${fmt(r.total)}`, null, h("div", {}, lag, counts, ctokSearch(), pager(r.total, size, page, "cashtokens"), ctokTable(r.items), pager(r.total, size, page, "cashtokens")));
+  }
+  let ctokTab = "holders";
+  async function vCtok() {
+    // The arg is the category id, with "|p<n>" for a page of its holders, NFTs or activity past the first.
+    const m = /^(.*)\|p(\d+)$/s.exec(arg || "");
+    const id = m ? m[1] : arg, size = 25, pg = m ? Math.max(1, Number(m[2])) : 1;
+    const c = await xapi("explorer.cashtoken", { chain: chain.key, category_id: id });
+    const pgr = (total) => total > size ? pager(total, size, pg, "ctok", null, null, (p) => (p > 1 ? `${id}|p${p}` : id)) : "";
+    const tabs = h("div", { class: "x-types" }, [["holders", `Holders · ${fmt(c.holders)}`], ["nfts", `NFTs · ${fmt(c.nfts)}`], ["activity", `Activity · ${fmt(c.txs)}`]].map(([k, l]) =>
+      h("button", { type: "button", class: "chip-btn" + (ctokTab === k ? " on" : ""), onclick: () => { ctokTab = k; go("ctok", id, false); } }, l)));
+    let body;
+    if (ctokTab === "holders") {
+      const r = await xapi("explorer.cashtoken_holders", { chain: chain.key, category_id: id, offset: (pg - 1) * size, n: size });
+      body = r.items.length ? h("div", {}, pgr(r.total), table([["Holder"], ["Coins", 1], ["NFTs", 1], ["Fungible", 1]], r.items.map((x) => ({ go: x.address ? () => go("address", x.address) : null,
+        cells: [[addrLink(x.address, x.tag)], [fmt(x.coins), 1], [fmt(x.nfts), 1], [x.amount === "0" ? "—" : units(x.amount, 0), 1]] }))), pgr(r.total))
+        : h("div", { class: "x-empty" }, pg > 1 ? "No holders on this page." : "Nobody holds any.");
+    } else if (ctokTab === "nfts") {
+      const r = await xapi("explorer.cashtoken_nfts", { chain: chain.key, category_id: id, offset: (pg - 1) * size, n: size });
+      body = r.items.length ? h("div", {}, pgr(r.total), table([["Coin"], ["Capability"], ["Commitment"], ["Holder"], ["Fungible", 1]], r.items.map((x) => ({ go: () => go("tx", x.txid),
+        cells: [[h("span", { class: "mono" }, short(`${x.txid}:${x.vout}`, 10, 6))], [h("span", { class: "chip" + (x.capability === "minting" ? " ins" : "") }, x.capability)],
+          [h("span", { class: "mono", title: x.commitment }, x.commitment ? short(x.commitment, 16, 8) : "—")], [addrLink(x.owner)], [x.amount === "0" ? "—" : units(x.amount, 0), 1]] }))), pgr(r.total))
+        : h("div", { class: "x-empty" }, pg > 1 ? "No NFTs on this page." : "No NFT of this category is unspent.");
+    } else {
+      const r = await xapi("explorer.cashtoken_activity", { chain: chain.key, category_id: id, offset: (pg - 1) * size, n: size });
+      body = r.items.length ? h("div", {}, pgr(r.total), table([["Event"], ["Block"], ["Time"], ["Txid"]], r.items.map((x) => ({ go: () => go("tx", x.txid),
+        cells: [[h("span", { class: "chip" }, x.kind)], [fmt(x.height)], [h("span", { class: "faint" }, stamp(x.time))], [h("span", { class: "mono" }, short(x.txid, 14, 8))]] }))), pgr(r.total))
+        : h("div", { class: "x-empty" }, "No activity yet.");
+    }
+    const ft = c.ft_minted !== "0";
+    return h("div", {}, crumbs(link("CashTokens", "cashtokens"), short(c.category, 8, 6)),
+      head(`Token ${short(c.category, 10, 6)}`, ft ? pill("fungible", true) : "", c.nfts ? pill(`${fmt(c.nfts)} NFT${c.nfts === 1 ? "" : "s"}`, true) : "", c.nft_minting ? pill("can mint NFTs") : ""),
+      kv([["Category", h("span", { class: "mono" }, c.category)], ["Number", `#${fmt(c.number)}`],
+        ["Genesis", h("span", {}, link(`block ${fmt(c.genesis_height)}`, "block", String(c.genesis_height)), c.genesis_time ? ` · ${when(c.genesis_time)}` : "")],
+        ["Genesis tx", link(short(c.genesis_txid, 12, 8), "tx", c.genesis_txid, "mono")],
+        ft && ["Supply (minted)", units(c.ft_minted, 0)], ft && ["Circulating", units(c.ft_circulating, 0)], ft && ["Burned", units(c.ft_burned, 0)],
+        ["NFTs", `${fmt(c.nfts)} unspent: ${fmt(c.nft_minting)} minting, ${fmt(c.nft_mutable)} mutable, ${fmt(c.nft_immutable)} immutable · ${fmt(c.nfts_made)} made`],
+        ["Coins", fmt(c.coins)], ["Holders", fmt(c.holders)], ["Transactions", fmt(c.txs)],
+        !c.genesis_seen && ["Note", "no genesis was seen for it: its tokens first appear in the transaction above"]]),
+      h("p", { class: "x-note" }, "Amounts are whole token units: CashTokens carry no decimals on the chain (a registry, BCMR, may name them; not read here)."),
+      tabs, body);
+  }
   async function vNames() {
     const size = 50, page = pageOf();
     const r = await xapi("explorer.names", { chain: chain.key, offset: (page - 1) * size, n: size });
@@ -697,10 +774,10 @@
         t.dunestone && ["Dunestone", duneStone(t.dunestone)]]),
       h("div", { class: "x-flow" },
         io(t.inputs.map((i) => i.coinbase ? h("div", {}, h("span", { class: "chip" }, "new coins (coinbase)")) :
-          h("div", {}, h("span", { class: "a" }, addrLink(i.address, i.tag)), h("span", {}, link(i.value != null ? coins(i.value) : "?", "tx", i.txid))))),
+          h("div", {}, h("span", { class: "a" }, addrLink(i.address, i.tag)), h("span", {}, i.token ? ctokChip(i.token) : "", link(i.value != null ? coins(i.value) : "?", "tx", i.txid))))),
         h("div", { class: "arrow" }, "→"),
         io(t.outputs.map((o) => h("div", {}, h("span", { class: "a" }, o.op_return ? h("span", { class: "chip" }, "OP_RETURN data") : addrLink(o.address, o.tag)),
-          h("span", { class: "r" }, o.inscriptions.map((id) => link("◆", "inscription", id, "ins-on")), (o.dunes || []).map((d) => link(`${duneAmt(d.amount, d)} `, "dune", d.id, "chip")), coins(o.value), " ",
+          h("span", { class: "r" }, o.inscriptions.map((id) => link("◆", "inscription", id, "ins-on")), (o.dunes || []).map((d) => link(`${duneAmt(d.amount, d)} `, "dune", d.id, "chip")), o.token ? ctokChip(o.token, o.token_burned) : "", coins(o.value), " ",
             o.spent_by ? link("spent", "tx", o.spent_by.txid, "faint") : h("span", { class: "faint" }, o.op_return ? "" : "unspent")))))));
   }
   // A transaction's dunestone, read for people.
@@ -724,6 +801,7 @@
       a.note ? h("p", { class: "note" }, a.note) : "",
       // With waiting transactions: the balance as the mempool leaves it, the blocks' figure beside it.
       kv([["Address", h("span", { class: "mono" }, a.address)],
+        a.token_address && a.token_address !== a.address && ["Token address", h("span", { class: "mono", title: "The same coins' token-aware CashAddr (type 2/3): give this one to be paid CashTokens" }, a.token_address)],
         a.pending ? ["Balance", h("span", {}, coins(a.pending.balance), h("span", { class: "faint" }, ` · ${coins(a.balance)} confirmed`
           + (a.pending.arriving ? ` · ${coins(a.pending.arriving)} arriving` : "") + (a.pending.leaving ? ` · ${coins(a.pending.leaving)} leaving` : "") + " (in the mempool)"))]
           : a.balance != null ? ["Balance", a.behind_by > 2 ? h("span", {}, coins(a.balance), h("span", { class: "faint" }, ` · as of block ${fmt(a.as_of && a.as_of.height)}, ${fmt(a.behind_by)} behind the network`)) : coins(a.balance)]
@@ -734,6 +812,8 @@
         a.inscription_count != null && ["Inscriptions held", fmt(a.inscription_count)]]),
       a.tokens && a.tokens.length ? h("div", {}, h("h2", { class: "x-h2" }, "Tokens"), table([["Tick"], ["Balance", 1], ["Transferable", 1]],
         a.tokens.map((t) => ({ go: () => go("token", t.tick), cells: [[h("b", {}, t.tick)], [units(t.overall, t.dec), 1], [units(t.transferable, t.dec), 1]] })))) : "",
+      a.cashtokens && a.cashtokens.length ? h("div", {}, h("h2", { class: "x-h2" }, "CashTokens"), table([["Category"], ["Coins", 1], ["NFTs", 1], ["Fungible", 1]],
+        a.cashtokens.map((t) => ({ go: () => go("ctok", t.category), cells: [[h("span", { class: "mono" }, short(t.category, 12, 8))], [fmt(t.coins), 1], [fmt(t.nfts), 1], [t.amount === "0" ? "—" : units(t.amount, 0), 1]] })))) : "",
       a.dunes && a.dunes.length ? h("div", {}, h("h2", { class: "x-h2" }, "Dunes"), table([["Dune"], ["Id"], ["Coins", 1], ["Balance", 1]],
         a.dunes.map((d) => ({ go: () => go("dune", d.id), cells: [[h("b", {}, d.spaced_name || d.id)], [h("span", { class: "mono faint" }, d.id)], [fmt(d.coins), 1], [duneAmt(d.amount, d), 1]] })))) : "",
       a.inscriptions && a.inscriptions.length ? h("div", {}, h("h2", { class: "x-h2" }, "Inscriptions"), monosNote(a.mesh_parts?.ord), insGrid(a.inscriptions)) : "",
@@ -1239,7 +1319,7 @@
         cells: [[x.name || "—"], [String(x.propertyid), 1], [x.balance, 1], [x.reserved ?? "", 1]] }))) : h("div", { class: "x-empty" }, "No Omni balances."));
   }
   const VIEWS = { collections: vCollections, collection: vCollection, home: vHome, blocks: vBlocks, mempool: vMempool, rich: vRich, inscriptions: vInscriptions, tokens: vTokens, names: vNames, maps: vMaps, dogefeed: vDogeFeed, dfpost: vDfPost, dfaddr: vDfAddr, ledger: vLedger,
-    block: vBlock, tx: vTx, address: vAddress, inscription: vInscription, token: vToken, name: vName, map: vMap, dunes: vDunes, dune: vDune,
+    block: vBlock, tx: vTx, address: vAddress, inscription: vInscription, token: vToken, name: vName, map: vMap, dunes: vDunes, dune: vDune, cashtokens: vCashTokens, ctok: vCtok,
     ltokens: vLTokens, linscs: vLInscs, ltoken: vLToken, linsc: vLInsc, tag: vTag, results: vResults,
     omni: vOmni, oprop: vOProp, otx: vOTx, oblock: vOBlock, oaddr: vOAddr };
 

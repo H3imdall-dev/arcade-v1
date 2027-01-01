@@ -267,16 +267,16 @@ pub fn agrees(params: &ChainParams, best: &Hash256, reply: &[HeaderEntry]) -> bo
 /// A source asked for headers with our own locator along the best header chain (the Syncer's
 /// runs along the connected chain, which during an init is genesis alone: a source on our chain
 /// past a made-up fork could then only answer from genesis, all known, and never be heard).
-struct Located<'a, 'b> {
-    inner: &'a mut (dyn BlockSource + 'b),
-    db: &'a ChainDb,
-    c: u16,
-    back: &'a [Hash256],
-    p: &'a ChainParams,
+pub(crate) struct Located<'a, 'b> {
+    pub(crate) inner: &'a mut (dyn BlockSource + 'b),
+    pub(crate) db: &'a ChainDb,
+    pub(crate) c: u16,
+    pub(crate) back: &'a [Hash256],
+    pub(crate) p: &'a ChainParams,
     /// The last header of the source's last answer (whose branch it feeds).
-    last: Option<Hash256>,
+    pub(crate) last: Option<Hash256>,
     /// Header bytes this source sent this round.
-    bytes: u64,
+    pub(crate) bytes: u64,
 }
 
 impl BlockSource for Located<'_, '_> {
@@ -288,6 +288,9 @@ impl BlockSource for Located<'_, '_> {
         self.bytes += reply.iter().map(entry_bytes).sum::<u64>();
         self.last = reply.last().map(|e| self.p.block_id(&e.header));
         Ok(reply)
+    }
+    fn headers_after(&mut self, at: &Hash256) -> std::result::Result<Vec<HeaderEntry>, String> {
+        self.inner.headers_after(at)
     }
     fn get_blocks(&mut self, hashes: &[Hash256]) -> std::result::Result<Vec<Vec<u8>>, String> {
         self.inner.get_blocks(hashes)

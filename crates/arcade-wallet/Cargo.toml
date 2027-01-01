@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 arcade-chain = { version = "0.1.0", path = "../arcade-chain" }
+arcade-bchvm = { version = "0.1.0", path = "../arcade-bchvm" }
 arcade-ledger = { version = "0.1.0", path = "../arcade-ledger" }
 bip39 = { version = "2", features = ["rand"] }
 blake3 = { version = "1", default-features = false, features = ["std", "pure"] }

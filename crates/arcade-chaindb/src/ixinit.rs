@@ -386,7 +386,7 @@ pub(crate) type St<'a> = (Buf<'a>, Buf<'a>, Buf<'a>, Buf<'a>, crate::ixbulk::Tap
 /// Step 1's rows of one transaction at height `h`, block number `b`, position `p` (and its entry
 /// in the index stream). `fu`: rows at or below it are filed (crate::ixdirect).
 #[allow(clippy::too_many_arguments)]
-fn extract_tx(c: u16, fu: Option<u32>, xt_on: bool, xrows: &AtomicU64, tap: Option<&crate::ixbulk::Tap<'_>>, st: &mut St<'_>, h: u32, b: u32, p: u32, tx: &Tx) -> Result<()> {
+fn extract_tx(c: u16, cash: bool, fu: Option<u32>, xt_on: bool, xrows: &AtomicU64, tap: Option<&crate::ixbulk::Tap<'_>>, st: &mut St<'_>, h: u32, b: u32, p: u32, tx: &Tx) -> Result<()> {
     use crate::addrbuild::hist_val;
     let filed = |h: u32| fu.is_some_and(|f| h <= f);
     if let Some(t) = tap {
@@ -415,8 +415,10 @@ fn extract_tx(c: u16, fu: Option<u32>, xt_on: bool, xrows: &AtomicU64, tap: Opti
         }
     }
     for (vout, o) in tx.outputs.iter().enumerate() {
-        let sid = script_id(&o.script_pubkey);
-        let unspendable = is_unspendable(o.value, &o.script_pubkey);
+        // Bitcoin Cash: the address is the locking script's, after any token prefix (crate::db::addr_script).
+        let locking = if cash { arcade_chain::cashtoken::locking(&o.script_pubkey) } else { &o.script_pubkey[..] };
+        let sid = script_id(locking);
+        let unspendable = is_unspendable(o.value, locking);
         let mut v = Vec::with_capacity(34);
         v.extend_from_slice(&h.to_be_bytes());
         v.extend_from_slice(&o.value.to_be_bytes());
@@ -468,6 +470,8 @@ fn kinds(dir: &Path, tmp: &Path, c: u16) -> [Runs; 10] {
 pub(crate) struct OnePass<'a> {
     db: &'a ChainDb,
     c: u16,
+    /// Bitcoin Cash (token prefixes).
+    cash: bool,
     upto: u32,
     dir: PathBuf,
     tmp: PathBuf,
@@ -495,7 +499,7 @@ impl<'a> OnePass<'a> {
             t.begin(&mut st.4, h, b)?;
         }
         for (p, tx) in txs.iter().enumerate() {
-            extract_tx(self.c, self.fu, self.xt_on, &self.xrows, tap, st, h, b, p as u32, tx)?;
+            extract_tx(self.c, self.cash, self.fu, self.xt_on, &self.xrows, tap, st, h, b, p as u32, tx)?;
         }
         Ok(())
     }
@@ -663,6 +667,7 @@ impl ChainDb {
         Ok(Some(OnePass {
             db: self,
             c,
+            cash: params.format.cash,
             upto,
             runs: kinds(&dir, &tmp, c),
             dir,
@@ -896,7 +901,7 @@ impl ChainDb {
                 }
                 for (p, raw) in txs {
                     let tx = Tx::parse_with(raw, &params.format).map_err(|e| err(e.to_string()))?;
-                    extract_tx(c, fu, xt_on, &xrows, tap, st, h, b, *p, &tx)?;
+                    extract_tx(c, params.format.cash, fu, xt_on, &xrows, tap, st, h, b, *p, &tx)?;
                 }
                 Ok(())
             };

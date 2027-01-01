@@ -5,7 +5,8 @@
 //!
 //! held at its P2SH address. The claim spends it with `<sig> <secret> OP_1 <redeem>`; the refund with
 //! `<sig> OP_0 <redeem>`, the lock's time as nLockTime and every input not final. Both SIGHASH_ALL, the legacy
-//! signature hash (legacy.rs). The time is a time, never a height. Vectors: tests/data/htlc_vectors.json, made
+//! signature hash (legacy.rs); on Bitcoin Cash SIGHASH_ALL | SIGHASH_FORKID and its digest (arcade_bchvm::sighash),
+//! which is all its nodes take. The time is a time, never a height. Vectors: tests/data/htlc_vectors.json, made
 //! with the original's own htlc.py.
 
 use crate::legacy::{self, In, Shape, ALL};
@@ -152,9 +153,14 @@ fn spend(p: &ChainParams, lock: &Htlc, coins: &[(OutPoint, u64)], outputs: Vec<(
         outputs,
         lock_time,
     };
+    // Bitcoin Cash: each input's FORKID digest (the coin's value in it).
+    let cash = if p.format.cash { Some(forkid_digests(&shape, coins, lock)?) } else { None };
     let mut sigs = Vec::new();
     for i in 0..coins.len() {
-        let d = legacy::sighash(&shape, i, &redeem, ALL)?;
+        let d = match &cash {
+            Some(v) => v[i],
+            None => legacy::sighash(&shape, i, &redeem, ALL)?,
+        };
         let mut ss = Vec::new();
         push(&mut ss, &sign(&d));
         match secret {
@@ -170,17 +176,36 @@ fn spend(p: &ChainParams, lock: &Htlc, coins: &[(OutPoint, u64)], outputs: Vec<(
     Ok(legacy::serialize(&shape, &sigs))
 }
 
+/// Bitcoin Cash's hash type for a lock's claim and refund: SIGHASH_ALL | SIGHASH_FORKID.
+pub const ALL_FORKID: u32 = 0x41;
+
+/// The hash type a lock's spend on `p` signs with.
+pub fn hash_type(p: &ChainParams) -> u32 {
+    if p.format.cash { ALL_FORKID } else { ALL }
+}
+
+/// Every input's SIGHASH_ALL | SIGHASH_FORKID digest of `shape`, each spending a coin of the lock (`coins`' values).
+fn forkid_digests(shape: &Shape, coins: &[(OutPoint, u64)], lock: &Htlc) -> Result<Vec<[u8; 32]>, String> {
+    let raw = legacy::serialize(shape, &[]);
+    let tx = arcade_chain::Tx::parse_with(&raw, &arcade_chain::Format::BITCOIN_CASH).map_err(|e| e.to_string())?;
+    let (script, redeem) = (lock.script(), lock.redeem());
+    let spent: Vec<arcade_bchvm::Coin> = coins.iter().map(|c| arcade_bchvm::Coin { value: c.1, script: &script }).collect();
+    let ctx = arcade_bchvm::TxContext::new(&tx, &spent);
+    let t = arcade_bchvm::sig::SigHashType(ALL_FORKID);
+    Ok((0..coins.len()).map(|i| arcade_bchvm::sighash::signature_hash(&redeem, &ctx, i, t, arcade_bchvm::flags::SCRIPT_ENABLE_SIGHASH_FORKID).0).collect())
+}
+
 /// The claim: every coin of the lock spent with the secret, signed by the claimer (htlc.claimed).
 pub fn claim(p: &ChainParams, lock: &Htlc, coins: &[(OutPoint, u64)], outputs: Vec<(u64, Vec<u8>)>, secret: &[u8], key: &SecretKey) -> Result<Vec<u8>, String> {
     if hash_of(secret) != lock.hash {
         return Err("that secret does not open this lock".into());
     }
-    spend(p, lock, coins, outputs, &|d| legacy::sign_for(p, key, d, ALL), Some(secret), tx_time_now())
+    spend(p, lock, coins, outputs, &|d| legacy::sign_for(p, key, d, hash_type(p)), Some(secret), tx_time_now())
 }
 
 /// The refund, signed by the refunder, nLockTime the lock's time (htlc.refunded).
 pub fn refund(p: &ChainParams, lock: &Htlc, coins: &[(OutPoint, u64)], outputs: Vec<(u64, Vec<u8>)>, key: &SecretKey) -> Result<Vec<u8>, String> {
-    spend(p, lock, coins, outputs, &|d| legacy::sign_for(p, key, d, ALL), None, tx_time_now())
+    spend(p, lock, coins, outputs, &|d| legacy::sign_for(p, key, d, hash_type(p)), None, tx_time_now())
 }
 
 /// The secret a claim revealed (htlc.secret_from_script_sig): any item its input script leaves whose SHA-256 is the
@@ -293,6 +318,47 @@ mod tests {
             let tx = arcade_chain::Tx::parse_with(&claim, &p.format).unwrap();
             assert_eq!(secret_from_script_sig(&tx.inputs[0].script_sig, &lock.redeem()), Some(secret));
         }
+    }
+
+    /// Bitcoin Cash: a claim and a refund sign with SIGHASH_ALL | SIGHASH_FORKID, and Bitcoin Cash's own script machine
+    /// (arcade_bchvm, Bitcoin Cash Node's rules at testnet4's tip) takes both; a legacy-signed claim it refuses.
+    #[test]
+    fn bitcoin_cash_claims_and_refunds_sign_with_forkid() {
+        let p = &arcade_chain::params::BITCOIN_CASH_TEST;
+        let sk = |b: u8| SecretKey::from_slice(&[b; 32]).unwrap();
+        let pk = |b: u8| secp256k1::PublicKey::from_secret_key(secp256k1::SECP256K1, &sk(b)).serialize().to_vec();
+        let secret = [7u8; 32];
+        let lock = Htlc { hash: hash_of(&secret), claimer: pk(1), refunder: pk(2), sized: true, time: 1_800_000_000 };
+        let script = lock.script();
+        let coins = [(OutPoint { txid: Hash256([9; 32]), vout: 1 }, 150_000), (OutPoint { txid: Hash256([8; 32]), vout: 0 }, 40_000)];
+        let to = arcade_ledger::address::p2pkh_script(&[3; 20]);
+        let flags = arcade_bchvm::flags::block_flags(&arcade_bchvm::flags::TEST4, 340_000);
+        let run = |raw: &[u8], values: [u64; 2]| -> Result<(), arcade_bchvm::ScriptError> {
+            let tx = arcade_chain::Tx::parse_with(raw, &p.format).unwrap();
+            let spent: Vec<arcade_bchvm::Coin> = values.iter().map(|v| arcade_bchvm::Coin { value: *v, script: &script }).collect();
+            let ctx = arcade_bchvm::TxContext::new(&tx, &spent);
+            (0..2).try_for_each(|i| arcade_bchvm::verify_input(&ctx, i, flags).map(|_| ()))
+        };
+        let outs = vec![(189_000, to.clone())];
+        let claim = claim(p, &lock, &coins, outs.clone(), &secret, &sk(1)).unwrap();
+        run(&claim, [150_000, 40_000]).unwrap();
+        // The digest covers each coin's value.
+        assert_eq!(run(&claim, [150_001, 40_000]), Err(arcade_bchvm::ScriptError::SigNullFail));
+        let refund = refund(p, &lock, &coins, outs.clone(), &sk(2)).unwrap();
+        run(&refund, [150_000, 40_000]).unwrap();
+        // The wallet's own check agrees (it runs the same machine on a cash chain).
+        let utxos: Vec<crate::tx::Utxo> = coins.iter().map(|c| crate::tx::Utxo { outpoint: c.0, value: c.1, script: script.clone() }).collect();
+        for raw in [&claim, &refund] {
+            let tx = arcade_chain::Tx::parse_with(raw, &p.format).unwrap();
+            assert!((0..2).all(|i| crate::verify::input(p, &tx, &utxos, i).is_ok()));
+        }
+        // Signed the legacy way (hash type 01), Bitcoin Cash Node refuses it.
+        let legacy = claim_on(&arcade_chain::params::PEPECOIN_TEST, &lock, &coins, outs, &secret, &sk(1));
+        assert_eq!(run(&legacy, [150_000, 40_000]), Err(arcade_bchvm::ScriptError::MustUseForkid));
+    }
+
+    fn claim_on(p: &ChainParams, lock: &Htlc, coins: &[(OutPoint, u64)], outs: Vec<(u64, Vec<u8>)>, secret: &[u8], key: &SecretKey) -> Vec<u8> {
+        claim(p, lock, coins, outs, secret, key).unwrap()
     }
 
     /// On Kotia (transactions carry a time, Format::POS_TIMED) a claim and a refund write the time now, signed (it is

@@ -21,6 +21,7 @@
     ["dogefeed", "DogeFeed", "D:// social posts, comments, quotes, likes, follows and tips (DogeFeed and arcades as registrars); serves the D:// indexer API", true, "dogefeed"],
     ["runes", "Runes", "coming: Bitcoin's fungible tokens", false, "runes"],
     ["dunes", "Dunes", "Dogecoin's runes-style tokens: etchings, mints, transfers and balances on coins (from block 5,084,000; coins holding dunes stay out of plain sends)", true, "dunes"],
+    ["cashtokens", "CashTokens", "Bitcoin Cash's tokens: every category, its supply, NFTs and holders, and what each address holds (from the tokens upgrade, May 2023; token coins stay out of plain sends)", true, "cashtokens"],
   ];
   const RIDERS = ["names", "maps", "tokens"];
   // Indexes that need ord: ticking one ticks ord, unticking ord unticks them.
@@ -253,7 +254,7 @@
     }));
     const noIdx = mode === "chain", light = mode === "light";
     // Runes only on Bitcoin, dunes only on Dogecoin: other chains don't list them.
-    $("c-idx").replaceChildren(...INDEXES.filter(([, , , , needs]) => (needs !== "runes" || c.runes) && (needs !== "dunes" || c.dunes) && (needs !== "dogefeed" || c.dogefeed)).map(([k, t, d, ok, needs]) => {
+    $("c-idx").replaceChildren(...INDEXES.filter(([, , , , needs]) => (needs !== "runes" || c.runes) && (needs !== "dunes" || c.dunes) && (needs !== "cashtokens" || c.cashtokens) && (needs !== "dogefeed" || c.dogefeed)).map(([k, t, d, ok, needs]) => {
       const can = ok && !light && (!noIdx || k === "addresses") && (needs !== "ord" || c.ord) && (k !== "tokens" || c.tokens);
       const l = document.createElement("label");
       l.className = can ? "" : "off";
@@ -770,7 +771,7 @@
     const can = st.arcade ? [] : st.mode === "chain" ? INDEXES.filter(([k]) => k === "addresses" && !have.includes(k))
       : st.mode === "full" || st.mode === "shared"
       ? INDEXES.filter(([k, , , ok, needs]) => ok && !have.includes(k) && (needs !== "ord" || info.ord) && (k !== "tokens" || info.tokens)
-          && (needs !== "runes" || info.runes) && (needs !== "dunes" || info.dunes) && (needs !== "dogefeed" || info.dogefeed)) : [];
+          && (needs !== "runes" || info.runes) && (needs !== "dunes" || info.dunes) && (needs !== "cashtokens" || info.cashtokens) && (needs !== "dogefeed" || info.dogefeed)) : [];
     add.replaceChildren(...(can.length ? [Object.assign(document.createElement("h3"), { textContent: `Indexes you can add to ${st.name}` })] : []),
       ...can.map(([k, t, d]) => {
         const row = document.createElement("div"); row.className = "addrow";

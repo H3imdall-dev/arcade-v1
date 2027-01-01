@@ -80,6 +80,7 @@ Index tables themselves (state) aren't paid: they change every block, so they ca
 | Mainnet `arc` | `arc`, `pep`, `peptest`, `doge`, `dgb`, `flop`, `wjk`, `kot`, `ltc`, `btc` |
 | Testnet `arctest` | `arctest`, `pep`, `peptest`, `doge`, `dgb`, `dgbtest`, `flop`, `wjk`, `kot`, `ltc`, `ltctest`, `btc` |
 | Testnet `arctest`, from rules version 4 | the above and `shic`, `bel`, `lky`, `jkc` (`Net::listed_v4`) |
+| Testnet `arctest`, from rules version 15 | the above and `bch`, `bchtest` (`Net::listed_v15`) |
 
 That is the ARCADE chain itself, Pepecoin, Pepecoin testnet, Dogecoin, DigiByte, Flopcoin, Wojakcoin, Kotia, Litecoin and **Bitcoin**; the testnet adds the DigiByte and Litecoin test chains, and from the rules version 4 height (ARCADE issue #6) Shibacoin `shic`, Bellscoin `bel`, Luckycoin `lky` and Junkcoin `jkc`. Listing is read at a height (`Net::listed_at`): a catalog entry is judged at its block's height, so one for a Shibacoin segment is refused below the version 4 height and taken from it; block 0's catalog (the genesis list) at height 0; what an arcade offers, seals, watches for fraud and shows (Earn ARCADE's "not paid on this network", `arc.catalog`, `arc.sealing`) at the next block's. On mainnet those four are not listed. Listing a chain is a rules version, and each listed chain adds its headers to every ARCADE node (§2.4).
 

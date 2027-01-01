@@ -3,14 +3,18 @@
 //!
 //! Nothing here touches storage or the network; it is pure and testable.
 
+pub mod abla;
 pub mod altcoins;
 pub mod asert;
 pub mod auxpow;
 pub mod bitcoin;
+pub mod bch;
 pub mod block;
+pub mod cashtoken;
 pub mod dns;
 pub mod dogecoin;
 pub mod encode;
+pub mod fastblocks;
 pub mod format;
 pub mod hash;
 pub mod kotia_pos;
