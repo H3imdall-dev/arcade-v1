@@ -118,6 +118,7 @@ pub fn sign_out(node: &Node, id: &str) -> Result<Value, String> {
         }
     }
     node.app.drop_account(id).map_err(|e| e.to_string())?;
+    crate::kikomem::drop_account(node, id)?;
     save(node, &l)?;
     let _ = node.app.event("wallet", &format!("signed out account {id}"));
     // Its swaps and orders sign with its keys only: they wait (nothing is signed) until it is added back.

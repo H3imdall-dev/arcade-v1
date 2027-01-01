@@ -7,7 +7,7 @@ Put this file on your PATH (executable), then use the remote `arcade::@owner/nam
   git remote add arcade arcade::@you/project      # or: git remote set-url --push origin arcade::@you/project
   git push arcade main
 
-A push packs only the objects the repository on the chain doesn't have yet (git pack-objects, in pieces under 3 MB so
+A push packs only the objects the repository on the chain doesn't have yet (git pack-objects, in pieces of at most 3.5 MB so
 each fits a block), publishes each piece from this computer's arcade wallet, then a manifest naming every ref and pack,
 and once that is in a block a signed push record points @owner/name at it. Any size works: big pushes are several
 transactions, each paid at the blob price (about 0.01 ARCADE per kB). The first push to a name under your own @tag

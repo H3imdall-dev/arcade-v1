@@ -1,0 +1,25 @@
+/* kiko-page.css: the page Kiko lays out, over base.css. One file for every such site, so it is inscribed once a chain. */
+.t-green { --accent: #22703a; --accent-ink: #fff; }
+.t-gold { --accent: #8a5a00; --accent-ink: #fff; }
+.t-berry { --accent: #a8265e; --accent-ink: #fff; }
+.t-sea { --accent: #0b6a8f; --accent-ink: #fff; }
+.t-plum { --accent: #6a3fb5; --accent-ink: #fff; }
+@media (prefers-color-scheme: dark) {
+  .t-green { --accent: #5fce78; --accent-ink: #08210f; }
+  .t-gold { --accent: #ffc73a; --accent-ink: #1b1400; }
+  .t-berry { --accent: #ff8fb8; --accent-ink: #2b0716; }
+  .t-sea { --accent: #6cc7ea; --accent-ink: #04202c; }
+  .t-plum { --accent: #bfa2ff; --accent-ink: #170a33; }
+}
+.hero { padding: 40px 0 28px; margin-bottom: 28px; background: var(--accent); color: var(--accent-ink); box-shadow: 0 0 0 100vmax var(--accent); clip-path: inset(0 -100vmax); }
+.hero h1 { font-size: clamp(30px, 8vw, 52px); margin: 0 0 10px; overflow-wrap: anywhere; }
+.hero p { font-size: 19px; margin: 0; max-width: 60ch; }
+.part { margin: 28px 0; max-width: 68ch; }
+.part h2 { margin: 0 0 8px; font-size: 24px; color: var(--accent); }
+.part p { margin: 0 0 12px; overflow-wrap: anywhere; }
+.pics { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); margin: 28px 0; }
+.pics figure { margin: 0; }
+.pics svg, .one { display: block; width: 100%; height: auto; border-radius: var(--radius); }
+.pics figcaption { padding: 6px 2px; font-size: 14px; color: var(--faint); }
+.go { display: flex; flex-wrap: wrap; gap: 10px; margin: 28px 0; }
+.go .btn { min-height: 44px; overflow-wrap: anywhere; }

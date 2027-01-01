@@ -11,6 +11,8 @@
 //! Questions (`ask.do`):
 //!   chains                              the chains this arcade serves, with their tips
 //!   x       {chain, cmd, req}           an Explorer read (explorer::FORWARDABLE)
+//!                                       (and model.list, model.ask, model.answer: a model asked through this arcade,
+//!                                       when its owner lets browsers do so: lightmodels.rs)
 //!   content {id}                        an inscription's bytes (namesites::content), screened as /content is
 //!   site    {path, query}               a name's website file (/site/<name>/<path>, namesites::route), screened
 //!   app     {chain, id}                 an app from that chain's arcade ledger (pagechain::content), as /app/ serves it:
@@ -457,6 +459,9 @@ pub fn ask_once(node: &Node, peer: &str, ask: &Value, blob: &[u8]) -> Result<Ans
         d if d.starts_with("rt.") => rt(node, peer, ask).map(Answer::Json),
         "x" => {
             let cmd = ask["cmd"].as_str().unwrap_or("");
+            if crate::lightmodels::READS.contains(&cmd) {
+                return crate::lightmodels::read(node, peer, cmd, &ask["req"]).map(Answer::Json);
+            }
             if !crate::explorer::FORWARDABLE.contains(&cmd) {
                 return Err("not an explorer read".into());
             }

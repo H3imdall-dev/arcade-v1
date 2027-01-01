@@ -32,6 +32,7 @@ fn ctype(name: &str) -> &'static str {
         "png" => "image/png",
         "svg" => "image/svg+xml",
         "json" => "application/json",
+        "md" => "text/markdown; charset=utf-8",
         "ico" => "image/x-icon",
         "woff2" => "font/woff2",
         _ => "application/octet-stream",
@@ -168,6 +169,112 @@ mod tests {
         for (n, c) in [("wallet.send", "quote"), ("a.tip", "sign"), ("chains.remove", "danger"), ("wallet.phrase", "secret")] {
             assert_eq!(crate::commands::confirm_of(crate::commands::find(n).unwrap()), c, "{n}");
         }
+    }
+
+    /// Kiko is in the window the app and /ui/ both show. She is an experiment: her button is there for everybody, and she
+    /// does nothing until the person has read the notice and said yes. She asks a model through this computer's Models helper (chat_at, credit at the seller, a daily cap), with her skills pack, and has
+    /// no way to sign or send: no wallet, inscribe or swap command is in her script.
+    #[test]
+    fn kiko_asks_nothing_before_a_yes_and_never_signs() {
+        let html = String::from_utf8_lossy(file("index.html").unwrap().1).into_owned();
+        let js = String::from_utf8_lossy(file("kiko.js").expect("kiko.js is served").1).into_owned();
+        let (ct, pack) = file("kiko-skills.md").expect("her skills pack is served");
+        assert!(ct.starts_with("text/markdown"));
+        let pack = String::from_utf8_lossy(pack);
+        assert!(pack.contains("## About Kiko") && pack.contains("## Models on the mesh"), "the pack's parts");
+        assert!(html.contains("<script src=\"kiko.js\"></script>") && html.contains("id=\"o-kiko-on\""), "loaded, switched in Options");
+        // Her website maker: the phone browser's own three files, loaded before her.
+        for f in ["kiko-site.js", "kiko-live.js", "kiko-check.js", "kiko-memory.js", "kiko-base.css", "kiko-page.css"] {
+            assert!(file(f).is_some(), "{f} is served");
+        }
+        // Talking to her and her window: off until switched on, and what was heard is never sent by itself.
+        for f in ["kiko-voice.js", "kiko-window.js"] {
+            assert!(file(f).is_some() && html.find(&format!("src=\"{f}\"")).expect("loaded") < html.find("src=\"kiko.js\"").unwrap(), "{f}");
+        }
+        let voice = String::from_utf8_lossy(file("kiko-voice.js").unwrap().1).into_owned();
+        assert!(voice.contains("({ on: false, by: \"\"") || voice.contains("{ on: false, by: \"\""), "no microphone unless switched on");
+        assert!(!voice.contains("ask(") && voice.matches("api(\"").count() == voice.matches("api(\"kiko.").count(), "words go into her box and nowhere else");
+        assert!(html.find("src=\"kiko-site.js\"").expect("loaded") < html.find("src=\"kiko.js\"").unwrap());
+        // What she fills in stops at the page: the person reviews, presses and approves there.
+        for (f, from, to) in [("app.js", "async function fillSend(", "\n}\n"), ("inscribe.js", "  async function fill(", "\n  }\n")] {
+            let t = String::from_utf8_lossy(file(f).unwrap().1).into_owned();
+            let t = &t[t.find(from).expect(from)..];
+            let t = &t[..t.find(to).unwrap()];
+            for no in ["\"wallet.send", "\"ord.inscribe\"", "\"tag.claim", "sendJob(", "w-review", "w-sendnow", "send: true"] {
+                assert!(!t.contains(no), "{f}: {no}");
+            }
+        }
+        // Nobody has said yes until they press the notice's button, and both ways to a model stop without it.
+        assert!(js.contains("({ on: true, ok: 0,") && js.contains("const agreed = () => conf().ok >= NOTICE;"), "no yes by default");
+        assert_eq!(js.matches("ok: NOTICE").count(), 1, "one button gives it");
+        for (from, first) in [("async function ask(tapped) {", "if (!agreed()) {"), ("async function think(messages, c) {", "if (!agreed()) throw")] {
+            let t = &js[js.find(from).expect(from) + from.len()..];
+            assert!(t.trim_start().starts_with(first), "{from} asks for the yes first");
+        }
+        for says in ["Kiko is an experiment", "She gets things wrong.", "Check every payment yourself.", "Others can read your questions.", "Never write your 12 words"] {
+            assert!(js.contains(says), "the notice: {says}");
+        }
+        assert!(js.contains("class: \"kiko-exp\"") && html.contains("class=\"kiko-exp\">Experimental"), "said on her window and in Options");
+        assert!(js.contains("what: \"chat_at\"") && js.contains("to: \"self\", service: \"models\""), "through this computer's Models helper");
+        assert!(js.contains("spentToday() >= c.cap"), "a daily cap");
+        assert!(js.contains("if (recent(q))") && js.contains("abandon ability able"), "wallet words are never sent, checked against their list");
+        assert!(js.contains("if (c.term && !c.model.includes(\"@\")) return say(\"kiko\", CHOOSE"), "no stranger's model is picked while the terminal is hers");
+        for no in ["wallet.", "ord.inscribe", "inscribe.", "swap.", "trade.", "tag.claim", "a.tip"] {
+            assert!(!js.contains(&format!("\"{no}")), "Kiko can't sign or send ({no})");
+        }
+        // With "Use the terminal" (off unless turned on) she types lines into the Terminal, whose asks only the person's
+        // typed yes answers: she never calls the arcade with a command of her own choosing, and the Terminal asks before
+        // all but plain reads and refuses her secret commands, --yes, and reading or filling fields.
+        let term = String::from_utf8_lossy(file("terminal.js").unwrap().1).into_owned();
+        assert!(js.contains("term: false") && js.contains("await T.line(line)"), "the terminal is hers only when turned on, a line at a time");
+        assert!(!js.contains("answer(") && !js.contains("api(line") && !js.contains("api(m"), "she can't answer the Terminal's asks or call commands herself");
+        // Her memory: only the kiko.memory commands keep or read it, a note is kept from a button alone, none goes along
+        // while the terminal is hers, and what is filled in is read before any note is looked at.
+        let mem = String::from_utf8_lossy(file("kiko-memory.js").unwrap().1).into_owned();
+        assert!(html.find("src=\"kiko-memory.js\"").expect("loaded") < html.find("src=\"kiko.js\"").unwrap() && html.contains("id=\"o-kiko-mem\""));
+        assert!(mem.matches("api(\"").count() == mem.matches("api(\"kiko.memory").count(), "her memory calls nothing else");
+        assert!(js.contains("if (!memoryOn() || c.term) return { text: \"\", n: 0 };"), "no note goes along with the terminal");
+        assert!(js.find("const pays = readPays(q, got);").unwrap() < js.find("await background(q, c)").unwrap() && js.matches("background(q, c)").count() == 2, "a payment is read without the notes");
+        assert!(js.matches("keptAs(\"note\"").count() == 1, "one place keeps a note: the button");
+        // Her live checks read this arcade by a closed list of commands, each of which asks nothing and changes nothing.
+        let live = String::from_utf8_lossy(file("kiko-live.js").unwrap().1).into_owned();
+        assert!(js.contains("window.kikoLive.READS.has(name) ? api(name, args)") && js.matches("api(name").count() == 1 && !live.contains("api("), "live checks go through the list alone");
+        let list = live.split("const READS = new Set([").nth(1).unwrap().split(']').next().unwrap();
+        let list: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
+        assert!(list.len() > 5, "{list:?}");
+        for n in &list {
+            let c = crate::commands::find(n).unwrap_or_else(|| panic!("{n} is no command"));
+            assert!(matches!(c.perm, crate::commands::Perm::Public | crate::commands::Perm::Read) && crate::commands::confirm_of(c).is_empty(), "{n} is no plain read");
+            assert!(crate::commands::params_of(c).iter().all(|p| p["secret"].is_null()), "{n} takes a secret");
+            // (wallet.keys tells addresses and balances; no other command of the wallet, the messages or the account.)
+            assert!(*n == "wallet.keys" || !["msg", "group", "contacts", "vault", "account", "wallet", "folder"].contains(&n.split('.').next().unwrap()), "{n} isn't hers to read");
+        }
+        let kl = &term[term.find("async function kikoLine").expect("the Terminal's Kiko line")..];
+        let kl = &kl[..kl.find("\n  }\n").unwrap()];
+        assert!(kl.contains("const may = words.length ? kikoRule(words)") && kl.contains("await run(line, { words, json, asked: may.ask })"), "decided on the words that run");
+        assert!(kl.contains("may.swap ? offerIs(words) : `Kiko wants to run: ${lineShown(words)}") && kl.contains("if (!(await ask(what)))") && !kl.contains("answer("), "asked whole, and she can't answer");
+        assert!(kl.contains("window.arcadeKiko.secretIn(text)"), "what it printed is checked before a model gets it");
+        let rule = &term[term.find("function kikoRule").expect("what becomes of her line")..];
+        let rule = &rule[..rule.find("\n  }\n").unwrap()];
+        assert!(rule.contains("(?:key|payout|payout_dd|maker_fee)=") && rule.contains("apps\\.(?:install|launch|open)"), "an offer takes no key, and an app is never one by a transaction id alone");
+        assert!(rule.contains("c.confirm === \"secret\"") && rule.contains("SECRET_WORDS.test(told.join(\" \"))") && rule.contains("--yes"), "no secrets, no --yes");
+        assert!(rule.contains("const told = w.filter((x) => !(/^key=[a-z0-9]{2,12}$/.test(x) && Object.hasOwn(TICKERS, x.slice(4))));"), "only key=<a chain's own short name> passes as no secret");
+        assert!(rule.contains("sub === \"fields\" || sub === \"fill\"") && rule.contains("wordsShown()"), "no fields, no screen with the words on it");
+        // Only plain reads run unasked: each is a command, asks nothing of anyone and holds no secret, and none tells of
+        // the person's messages, people, groups, folders or addresses.
+        let reads = term.split("const KIKO_READS = new Set([").nth(1).unwrap().split(']').next().unwrap();
+        let reads: Vec<&str> = reads.split('"').skip(1).step_by(2).collect();
+        assert!(reads.len() > 20 && ["status", "chains.list", "tx.status", "market.holdings"].iter().all(|n| reads.contains(n)), "{reads:?}");
+        for n in &reads {
+            let c = crate::commands::find(n).unwrap_or_else(|| panic!("{n} is no command"));
+            assert!(matches!(c.perm, crate::commands::Perm::Public | crate::commands::Perm::Read) && crate::commands::confirm_of(c).is_empty(), "{n} is no plain read");
+            assert!(crate::commands::params_of(c).iter().all(|p| p["secret"].is_null()), "{n} takes a secret");
+            assert!(!["msg", "group", "contacts", "mute", "folder", "vault", "account", "wallet", "events", "apps", "id"].contains(&n.split('.').next().unwrap()), "{n} is asked");
+        }
+        for n in ["arc.parent", "light.models", "apps.install", "apps.perms", "apps.folder_set", "folder.read", "msg.thread", "group.say", "contacts.list", "wallet.keys", "borrow.set", "chains.pause"] {
+            assert!(crate::commands::find(n).is_some() && !reads.contains(&n), "{n} is asked");
+        }
+        assert!(pack.contains("## Using the terminal") && html.contains("id=\"o-kiko-term\""), "her terminal part and switch");
     }
 
     /// No other page (a site, an inscription, an app: every frame) is in the window while it has a box for something

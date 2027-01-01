@@ -56,7 +56,8 @@ const ANSWER_SECS: u64 = 120;
 const SLOW_ANSWER_SECS: u64 = 600;
 const SLOW_COMMANDS: &[&str] = &[
     "apps.install", "chains.add", "chains.copy_from_dir", "chains.copy_verify", "chains.index_add", "chains.index_remove",
-    "chains.move", "chains.remove", "inscribe", "ord.inscribe", "share.install", "update.check", "wallet.import",
+    "chains.move", "chains.remove", "inscribe", "ord.inscribe", "share.install", "svc.ask", "update.check",
+    "wallet.import",
 ];
 /// Sending one request never takes long; a socket that takes none is stuck.
 const SEND_SECS: u64 = 30;
@@ -762,6 +763,9 @@ fn main() {
                 use tauri::Manager;
                 if let Some(w) = app.get_webview_window("main") {
                     heal(&w);
+                    // Talking to Kiko (dist/kiko-voice.js): asked for only when the person presses her microphone. The
+                    // pages this window shows in frames are sandboxed without a microphone in their allow list.
+                    allow_media(&w);
                 }
             }
             // ARCADE_DEMO=chains: open the Chains & Coins mockup and run a sample install

@@ -125,6 +125,44 @@ chain <net>
 
 Here `<client id>` is the client's mesh id: the hex of its ed25519 public key.
 
+## Asking a model (Kiko in the browser)
+
+A light client has no models helper, so it may ask a model through its arcade, when the arcade's owner turned that on
+(`light.models {on: true}`, or Options → Kiko; **off by default**). The code is in `crates/arcaded/src/lightmodels.rs`.
+The questions are `x` reads without a chain, and the client must have proved a registered @name:
+
+| `cmd` | `req` | Answer |
+|---|---|---|
+| `model.list` | `{}` | `{models: [{id, arcade, tag, state, small}], left, why, per_day, max_out, experimental}`: the models it may ask now |
+| `model.ask` | `{messages, model?, arcade?}` | `{job}`: the answer is being made (one at a time for a client), or `{error}`: why not |
+| `model.answer` | `{job}` | `{wait: seconds, so_far}` (`so_far`: what is written of it, when the model's helper sends `{delta}` pieces), then `{content, model, by, left}` or `{error}`, again for two minutes |
+| `model.stop` | `{job}` | `{stopped}`: it isn't wanted any more, and the client may ask again (it still counts toward the day) |
+
+- **Who pays:** the arcade's owner, from their credit at the seller (or nothing, with a model of their own). Their
+  limits: `per_day` answers for one @name (30), `arc_day` ARCADE a day for all browsers together (1), `max_out` tokens an
+  answer (700). An answer counts from its start, and the most it may cost (its question's bytes and `max_out` at the
+  offer's prices) is held from what is left of `arc_day` until its cost is known. An error gives both back; an answer
+  stopped, or one that ends with no word from the seller, keeps both.
+- **Which model:** only Qwen4 35B and others of about that size or bigger (27 billion parameters and up, read from the
+  name the seller gives it; a name that tells no size counts as smaller), so that people can expect the same of Kiko
+  everywhere. `small: true` lets smaller ones answer too (off by default, not recommended: they are wrong more often), and
+  `model.list` marks them `small`, so the browser can say so. Of these, the one the owner named (`model`, or
+  `model@arcade`), else a ready offer on the mesh, the bigger ones first, then the cheapest, one the owner has credit at
+  first. Only an offer whose answer fits in what is left today is listed or asked, whatever a
+  client names; with `arc_day` 0 only free ones, this arcade's own among them.
+- **Sizes:** at most 40 messages of plain text, 48 KB together, role system, user or assistant. Four answers are made
+  at once, at most two of them for one @name whatever keys it asks with (a stopped one counts until it has ended). An
+  answer holds at most 48 KB. One not fetched within 10 minutes is dropped, and one that was, two minutes later (so a
+  dropped link can fetch it again). Only the client that asked can fetch it.
+- **Experimental:** Kiko is an experiment and gets things wrong; `model.list` says `experimental: true`. A browser that
+  offers her says so before the first question, as the arcade's window does (she can be wrong, check every payment, test
+  chain first, others can read the questions, no 12 words or keys), and keeps the word on her window.
+- **Privacy:** the arcade keeps and logs no question and no answer. The arcade and whoever runs the model can read them,
+  and a client should say so.
+- An arcade with this off refuses (an error), so a client goes on to its next arcade; so does one asked about a job it
+  doesn't have. Any other refusal is an `{error}` answer: the question isn't handed on to other arcades. An arcade from
+  before this says "not an explorer read".
+
 ## Answered here first
 
 - `x` is answered from what this arcade holds (`local`, as for arcades' own forwarded reads). Only if that fails is it

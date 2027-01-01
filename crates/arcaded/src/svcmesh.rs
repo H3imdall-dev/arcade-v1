@@ -387,6 +387,17 @@ pub(crate) fn test_detach(service: &str, gen: u64) {
     }
 }
 
+/// Tests elsewhere: a line from that helper, and `arcade`'s offer of a service as if it had been heard (null: none).
+#[cfg(test)]
+pub(crate) fn test_out(service: &str, gen: u64, o: &Value) -> Result<(), String> {
+    helper_out(service, gen, o)
+}
+
+#[cfg(test)]
+pub(crate) fn test_offer(service: &str, arcade: &str, tag: &str, body: Value) {
+    st().lock().unwrap().offers.insert((service.to_string(), arcade.to_string()), json!({"o": arcade, "s": service, "at": now_s(), "tag": tag, "body": body}));
+}
+
 // ---------------------------------------------------------------- offers
 
 fn sign_offer(node: &Node, service: &str, body: Option<&Value>) -> Value {

@@ -1308,6 +1308,86 @@ body[data-termdock] #theme-frame { position: fixed; top: 0; left: 0; right: 0; h
 .insc-jfiles .insc-frow { gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
 .insc-jfiles .insc-frow code { font-size: 11px; overflow-wrap: anywhere; }
 
+/* Kiko, the arcade's helper (kiko.js): she does nothing until the person has read what she is and said yes. Her mark is a purple outline with no button behind it (#3a2a6b, #4a3888 on hover; a lighter purple on dark
+   screens so it shows). In the app she is her mark alone (the drawn avatar is the OS's): the outline pulses while she
+   thinks or answers, and turns teal and pulses while she waits for your yes. Still when idle, and still for anyone who
+   asks for less motion. */
+:root { --kiko: #3a2a6b; --kiko-hi: #4a3888; --kiko-wait: #14a89b; }
+@media (prefers-color-scheme: dark) { :root { --kiko: #a593e8; --kiko-hi: #bcaef0; --kiko-wait: #5fe0d2; } }
+.kiko-btn { position: fixed; right: 16px; bottom: 16px; z-index: 9000; width: 52px; height: 52px; padding: 0; border-radius: 50%;
+  display: grid; place-items: center; background: transparent; color: var(--kiko); border: 0; box-shadow: none; cursor: pointer;
+  filter: drop-shadow(0 0 2px var(--bg)) drop-shadow(0 0 1px var(--bg)); }
+.kiko-btn:hover { color: var(--kiko-hi); } .kiko-btn:focus-visible { outline: 3px solid var(--kiko-wait); outline-offset: 2px; }
+.kiko-mark svg { width: 42px; height: 42px; display: block; } .kiko-face { color: var(--kiko); } .kiko-face svg { width: 20px; height: 20px; display: block; }
+.kiko-btn.think .kiko-mark { animation: kiko-pulse 1.4s ease-in-out infinite; }
+.kiko-btn.waiting { color: var(--kiko-wait); } .kiko-btn.waiting .kiko-mark { animation: kiko-pulse 1.8s ease-in-out infinite; }
+@keyframes kiko-pulse { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.14); opacity: .6; } }
+@media (prefers-reduced-motion: reduce) { .kiko-btn.think .kiko-mark, .kiko-btn.waiting .kiko-mark { animation: none; } }
+.kiko-btn[hidden], .kiko-panel[hidden] { display: none; }
+.kiko-opt { display: block; font-size: .85em; opacity: .85; padding: 4px 10px 0; }
+.kiko-msg.run { font-family: var(--mono, monospace); font-size: .9em; opacity: .9; }
+.term-out .kiko { color: var(--t-warn); }
+.kiko-panel { position: fixed; right: 16px; bottom: 82px; z-index: 9001; width: min(420px, calc(100vw - 32px)); height: min(560px, calc(100vh - 90px));
+  display: flex; flex-direction: column; background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 6px 24px rgba(0,0,0,.22); }
+.kiko-head { cursor: move; touch-action: none; user-select: none; -webkit-user-select: none; display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+.kiko-head .kiko-sub { color: var(--muted); font-size: .85em; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .kiko-head button { flex: none; }
+.kiko-head :is(button) { cursor: pointer; } .kiko-head:focus-visible { outline: 2px solid var(--kiko-wait); outline-offset: -2px; }
+.kiko-exp { display: inline-block; flex: none; padding: 1px 7px; border: 1px solid var(--warn-line); border-radius: 9px; background: var(--warn-bg); color: var(--ink); font-size: 11px; font-weight: 600; line-height: 1.5; vertical-align: middle; }
+.kiko-panel.ask-first > :not(.kiko-head, .kiko-log) { display: none; } .kiko-panel.ask-first .kiko-head button:not([aria-label]) { display: none; }
+.kiko-notice { display: flex; flex-direction: column; gap: 10px; line-height: 1.45; } .kiko-notice h3, .kiko-notice p { margin: 0; } .kiko-notice h3 { color: var(--ink); font-size: 1.15em; } .kiko-notice ul { margin: 0; padding-inline-start: 1.2em; display: flex; flex-direction: column; gap: 8px; }
+.kiko-panel.drag { opacity: .94; }
+/* Put away: her button is a tab at the bottom edge. A dot: she answered meanwhile. */
+.kiko-tabname { display: none; }
+.kiko-btn.tab { bottom: 0; width: auto; min-width: 96px; height: 36px; padding: 0 14px 0 8px; display: flex; align-items: center; justify-content: center; gap: 6px; border: 1px solid var(--line); border-bottom: 0; border-radius: 10px 10px 0 0; background: var(--panel); font: inherit; font-weight: 600; }
+.kiko-btn.tab .kiko-tabname { display: inline; } .kiko-btn.tab .kiko-mark svg { width: 24px; height: 24px; }
+.kiko-btn.new::after { content: ""; position: absolute; top: 4px; right: 4px; width: 10px; height: 10px; border-radius: 50%; background: var(--kiko-wait); }
+/* The microphone, and what it is doing. */
+.kiko-mic { display: grid; place-items: center; min-width: 34px; } .kiko-mic[hidden] { display: none; }
+.kiko-mic.on { background: var(--bad, #c0392b); border-color: var(--bad, #c0392b); color: #fff; animation: kiko-listen 1.6s ease-in-out infinite; }
+@keyframes kiko-listen { 50% { opacity: .65; } }
+.kiko-hear { font-size: .85em; padding: 4px 10px 0; color: var(--muted); } .kiko-hear.on { color: var(--bad, #c0392b); font-weight: 600; } .kiko-hear[hidden] { display: none; }
+@media (prefers-reduced-motion: reduce) { .kiko-mic.on { animation: none; } }
+.kiko-log { flex: 1; overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.kiko-msg { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.4; padding: 7px 10px; border-radius: 8px; max-width: 92%; }
+.kiko-msg.kiko { background: var(--note-bg); border: 1px solid var(--note-line); align-self: flex-start; }
+.kiko-msg.you { background: var(--accent); color: var(--accent-ink); align-self: flex-end; }
+.kiko-msg.meta { color: var(--muted); font-size: .78em; padding: 0 10px; align-self: flex-start; }
+.kiko-msg.warn { background: var(--warn-bg); border-color: var(--warn-line); }
+.kiko-msg.wait { opacity: .6; }
+.kiko-row { display: flex; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--line); }
+.kiko-in { flex: 1; resize: none; font: inherit; }
+.kiko-foot { color: var(--muted); font-size: .75em; padding: 0 10px 8px; }
+#insc-kiko-note { margin: 0 0 12px; color: var(--ink); scroll-margin-top: 10px; }
+.kiko-under, .kiko-tries { display: flex; flex-wrap: wrap; gap: 6px; }
+.kiko-tries { flex-direction: column; align-items: flex-end; margin-top: 4px; }
+.kiko-chip { max-width: 100%; text-align: start; overflow-wrap: anywhere; white-space: normal; border-radius: 14px; }
+.kiko-tries .kiko-chip { background: none; border: 1px solid var(--accent); color: var(--ink); }
+.kiko-tries .kiko-chip:hover { background: var(--accent-soft, var(--note-bg)); }
+/* The website she lays out (kiko-site.js, one file with the Arcade Browser's on phones: its class names are that one's). */
+.kiko-panel:has(.kiko-site) { width: min(520px, calc(100vw - 32px)); height: min(760px, calc(100vh - 90px)); }
+.kiko-card { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--note-bg); }
+.kiko-f { display: flex; flex-direction: column; gap: 4px; font-size: .9em; }
+.kiko-card .field { width: 100%; box-sizing: border-box; margin: 0; font: inherit; }
+.kiko-card select.field, .kiko-card select { appearance: auto; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--ink); }
+.kiko-card .muted { color: var(--muted); font-size: .85em; }
+.kiko-card .btn { font: inherit; font-weight: 600; padding: 7px 14px; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-ink); cursor: pointer; text-align: center; box-sizing: border-box; }
+.kiko-card .btn.grey { background: none; border-color: var(--line); color: var(--ink); } .kiko-card .btn.full { width: 100%; } .kiko-card .btn:disabled { opacity: .5; cursor: default; }
+.kiko-card .kiko-text { background: none; border: 0; color: var(--ink); text-decoration: underline; padding: 4px; font: inherit; font-size: .9em; cursor: pointer; }
+.kiko-card :is(.btn, .kiko-text, summary):focus-visible, .kiko-card label.btn:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.kiko-card .kiko-row { padding: 0; border: 0; } .kiko-busy { flex: 1; align-self: center; }
+.kiko-hand, .kiko-memform textarea { width: 100%; box-sizing: border-box; font: inherit; resize: vertical; }
+.kiko-mem { display: flex; align-items: baseline; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--line); } .kiko-memtext { flex: 1; white-space: pre-wrap; overflow-wrap: anywhere; } .kiko-memat { color: var(--muted); font-size: .85em; white-space: nowrap; }
+.kiko-memform { display: flex; flex-direction: column; gap: 6px; padding: 6px 0; }
+.kiko-bad { color: var(--bad, #c0392b); font-size: .9em; }
+.kiko-view.all { height: auto; max-height: none; } .kiko-thumb { flex: none; width: 38px; height: 38px; border-radius: 6px; background: var(--panel); }
+.kiko-view:not(.all) { height: 330px; } .kiko-view { overflow: hidden; border: 1px solid var(--line); border-radius: 8px; background: #f6f7f4; color: #1d231f; }
+@media (prefers-color-scheme: dark) { .kiko-view { background: #111512; color: #e8ece6; } }
+.kiko-edit summary { cursor: pointer; padding: 4px 0; } .kiko-edit > * + * { margin-top: 10px; }
+.kiko-pics { display: flex; flex-direction: column; gap: 6px; } .kiko-pics > div { display: flex; gap: 6px; } .kiko-pics > div .btn { flex: none; }
+.kiko-checks { list-style: none; margin: 0; padding: 0; font-size: .88em; line-height: 1.45; }
+.kiko-checks li { position: relative; padding: 3px 0 3px 22px; }
+.kiko-checks li::before { position: absolute; left: 2px; content: "✓"; color: var(--trust-green, #2e8b44); font-weight: 700; }
+.kiko-checks .bad::before { content: "✕"; color: var(--bad, #c0392b); } .kiko-checks .look::before { content: "!"; color: var(--trust-yellow, #b27a00); left: 6px; }
 /* Browse: the box while an address opens (as the Arcade Browser draws it): the logo in a turning ring. */
 .b-load { min-height: 60vh; display: grid; place-content: center; justify-items: center; text-align: center; padding: 20px; color: var(--ink); }
 .b-load-ring { position: relative; width: 104px; height: 104px; margin-bottom: 22px; }

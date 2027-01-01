@@ -1062,12 +1062,12 @@ async function reviewDune(ch, sm) {
     const unit = `${r.spaced_name || r.dune} (${r.dune})`;
     const back = (r.back_to_wallet || []).map((b) => `${b.amount} ${b.spaced_name || b.id}`).join(", ");
     const left = r.left_out || [];
-    $("w-confirm-text").replaceChildren(
+    reviewLines(
       ...r.recipients.map((x) => h("div", {}, `Send ${x.amount} ${unit} to ${x.to}`)),
       h("div", { class: "s" }, `${r.recipients.length} output${r.recipients.length === 1 ? "" : "s"} of ${coins(r.postage, ch.key)} each · network fee ${coins(r.fee, ch.key)}`),
       h("div", { class: "s" }, back ? `Back to this wallet: ${back}` : "Nothing of it comes back: every unit is sent"),
       left.length ? h("div", { class: "s" }, `Not spent: ${left.map((l) => `${l.amount} on a coin ${l.why}`).join("; ")}`) : null);
-    $("w-confirm").hidden = false; msg(sm, "");
+    $("w-confirm").hidden = false; msg(sm, ""); beforeSend(ch, cur(), { to: r.recipients.length === 1 ? r.recipients[0].to : "" });
   } catch (e) { msg(sm, e.message, "bad"); }
 }
 
@@ -2210,10 +2210,10 @@ $("w-review").addEventListener("click", async () => {
     try {
       const r = await api("dd.send", { chain: ch.key, to, cents, send: false });
       pendingSend = { cmd: "dd.send", args: { chain: ch.key, to, cents } };
-      $("w-confirm-text").replaceChildren(
+      reviewLines(
         h("div", {}, `Send ${usd(r.cents)} DigiDollar to ${r.to}`),
         h("div", { class: "s" }, `network fee ${coins(r.fee, ch.key)}${r.change_cents ? ` · ${usd(r.change_cents)} back to you` : ""}`));
-      $("w-confirm").hidden = false; msg(sm, "");
+      $("w-confirm").hidden = false; msg(sm, ""); beforeSend(ch, cur(), { to: r.to });
     } catch (e) { msg(sm, e.message, "bad"); }
     return;
   }
@@ -2223,12 +2223,12 @@ $("w-review").addEventListener("click", async () => {
     try {
       const r = await api("ord.send", { chain: ch.key, inscription, to, send: false });
       pendingSend = { cmd: "ord.send", args: { chain: ch.key, inscription, to } };
-      $("w-confirm-text").replaceChildren(
+      reviewLines(
         h("div", {}, `Send ${W.ordPick ? (W.ordPick.label || "inscription #" + num(W.ordPick.n)) : "inscription " + r.inscription} to ${r.to}`),
         h("div", { class: "s" }, `its coin (${coins(r.value, ch.key)}) goes with it · network fee ${coins(r.fee, ch.key)}${r.kind_label && r.kind !== "legacy" ? ` · from your ${r.kind_label} address` : ""}`),
         // (On Dogecoin: when nobody could check the coin for dunes, which would go with it. docs/DUNES.md)
         cautionLine(r.caution));
-      $("w-confirm").hidden = false; msg(sm, "");
+      $("w-confirm").hidden = false; msg(sm, ""); beforeSend(ch, cur(), { to: r.to });
     } catch (e) { msg(sm, e.message, "bad"); }
     return;
   }
@@ -2237,10 +2237,10 @@ $("w-review").addEventListener("click", async () => {
     try {
       const r = await api("linsc.send", { chain: ch.key, inscription, to, send: false });
       pendingSend = { cmd: "linsc.send", args: { chain: ch.key, inscription, to } };
-      $("w-confirm-text").replaceChildren(
+      reviewLines(
         h("div", {}, `Send arcade inscription ${W.linsPick ? "#" + num(W.linsPick.n) : inscription} to ${r.to}`),
         h("div", { class: "s" }, `fee ${coins(r.fee, ch.key)}`));
-      $("w-confirm").hidden = false; msg(sm, "");
+      $("w-confirm").hidden = false; msg(sm, ""); beforeSend(ch, cur(), { to: r.to });
     } catch (e) { msg(sm, e.message, "bad"); }
     return;
   }
@@ -2252,10 +2252,10 @@ $("w-review").addEventListener("click", async () => {
       const w = cur(), from = w && w.own ? w.address : undefined;
       const r = await api("token20.send", { chain: ch.key, tick, amount, to, from, send: false });
       pendingSend = { cmd: "token20.send", args: { chain: ch.key, tick, amount, to, from } };
-      $("w-confirm-text").replaceChildren(
+      reviewLines(
         h("div", {}, `Send ${r.amount} ${r.tick} to ${r.to}`),
         h("div", { class: "s" }, `about ${coins(r.cost, ch.key)} in fees and postage · two steps: ${r.steps}`));
-      $("w-confirm").hidden = false; msg(sm, "");
+      $("w-confirm").hidden = false; msg(sm, ""); beforeSend(ch, cur(), { to: r.to });
     } catch (e) { msg(sm, e.message, "bad"); }
     return;
   }
@@ -2268,10 +2268,10 @@ $("w-review").addEventListener("click", async () => {
     try {
       const r = await api("token.send", { chain: ch.key, propertyid: t.propertyid, units, to, send: false });
       pendingSend = { cmd: "token.send", args: { chain: ch.key, propertyid: t.propertyid, units, to } };
-      $("w-confirm-text").replaceChildren(
+      reviewLines(
         h("div", {}, `Send ${amt} ${t.name || "of arcade token #" + t.propertyid} to ${to}`),
         h("div", { class: "s" }, `fee ${coins(r.fee, ch.key)}`));
-      $("w-confirm").hidden = false; msg(sm, "");
+      $("w-confirm").hidden = false; msg(sm, ""); beforeSend(ch, cur(), { to: r.to || to });
     } catch (e) { msg(sm, e.message, "bad"); }
     return;
   }
@@ -2289,7 +2289,7 @@ $("w-review").addEventListener("click", async () => {
     // Sent only as shown: to this address, for this fee (a twentieth more at most, as a rebuilt one's size may differ a little).
     pendingSend = { cmd: "wallet.send", args: { ...args, expect_to: r.to, max_fee: Math.ceil(r.fee * 1.05) } };
     const spent = r.kinds_spent || [];
-    $("w-confirm-text").replaceChildren(
+    reviewLines(
       h("div", {}, `Pay ${coins(r.amount, ch.key)} to ${r.to}`),
       h("div", { class: "s" }, `fee ${coins(r.fee, ch.key)} · ${r.vsize || r.size} bytes · from ${r.from}${r.kind_label ? ` (${r.kind_label})` : ""}`),
       spent.length > 1 || (spent.length === 1 && spent[0] !== r.kind_label) ? h("div", { class: "s" }, `spends coins of your ${spent.join(", ")} address${spent.length > 1 ? "es" : ""}; change to your ${r.kind_label} address`) : null,
@@ -2298,6 +2298,8 @@ $("w-review").addEventListener("click", async () => {
       cautionLine(r.caution));
     $("w-confirm").hidden = false;
     msg(sm, "");
+    // Who this goes to, before Send (sendcheck.js).
+    beforeSend(ch, w, { to: r.to, amount: r.amount, fee: r.fee, balance: balKnown(w) ? Number(w.balance) : null });
   } catch (e) {
     // "not enough coins: have X, need Y" in satoshis -> in the coin.
     const m = e.message.match(/have (\d+), need (\d+)/);
@@ -2311,13 +2313,44 @@ $("w-review").addEventListener("click", async () => {
     msg(sm, text + (left ? ` ${left}.` : "") + (dogeLike ? " Also: D... addresses look the same on DigiByte and Dogecoin, so make sure whoever you're paying uses DigiByte." : ""), "bad");
   }
 });
+// The review box's lines (replaceChildren writes a missing one as the word "null", so those are left out).
+const reviewLines = (...lines) => $("w-confirm-text").replaceChildren(...lines.filter(Boolean));
 // How well what a send relies on is backed, said before Send (crate ordsafe / shares::Trust): yellow when one
 // arcade alone vouched, grey when none could, red when arcades disagree. Green says nothing.
 function cautionLine(c) {
   if (!c || !c.note || c.level === "green") return null;
   return h("p", { class: "caution " + c.level, role: "alert" }, c.note);
 }
-$("w-cancel").addEventListener("click", () => { pendingSend = null; $("w-confirm").hidden = true; });
+$("w-cancel").addEventListener("click", () => { pendingSend = null; SC.run++; $("w-confirm").hidden = true; });
+// From Kiko (kiko.js): Send opened on chain `k` with the receiver and the amount the person wrote typed in. Nothing is
+// built or sent from here: Review and Send are theirs. Answers "", or why it wasn't done.
+async function fillSend(k, to, amount) {
+  window.arcadeExplorer?.pickKey?.(k);
+  const ch = picked();
+  if (ch.key !== k) return "That coin isn't on this arcade yet. Open Chains & Coins and tick Borrow beside it first.";
+  goTab("wallet");
+  if (!state.wallet) return "There is no wallet here yet. Make one first, on this page.";
+  // What was typed, picked or looked up before is another payment's: all of it goes. (The box says "@bob · their DOGE
+  // wallet" under itself until something is typed in it.)
+  const clear = () => {
+    pendingSend = null; $("w-confirm").hidden = true; msg($("w-send-msg"), ""); DM.reset();
+    if (typeof CC === "object") { CC.picked.clear(); CC.key = ""; }
+    for (const id of ["w-to", "w-amt"]) { $(id).value = ""; $(id).dispatchEvent(new Event("input", { bubbles: true })); }
+  };
+  clear();
+  await refreshWallet();
+  if (picked().key !== k || W.chain !== k) return "Another coin was picked meanwhile, so nothing was filled in.";
+  if (!(cur() || {}).own) { const own = W.list.find((w) => w.own); if (own) { W.sel = own.id; $("w-pick").value = own.id; drawCard(ch); } }
+  if ($("w-send-panel").hidden) $("w-btn-send").click();
+  if ($("w-send-panel").hidden || ![...$("w-asset").options].some((o) => o.value === k)) return `${ch.name} can't be sent from this wallet just now.`;
+  $("w-asset").value = k; assetChanged();
+  clear();
+  $("w-to").value = to; $("w-amt").value = amount;
+  $("w-amt").dispatchEvent(new Event("input", { bubbles: true }));
+  msg($("w-send-msg"), `Filled in from what you wrote to Kiko. ${/test$/.test(k) ? "These are test coins, with no price." : "This is real money, and a payment can't be undone."} Check who gets it and how much, then press Review.`);
+  $("w-send-panel").scrollIntoView({ block: "nearest" });
+  return "";
+}
 $("w-sendnow").addEventListener("click", async () => {
   if (!pendingSend) return;
   const b = $("w-sendnow"); b.disabled = true;

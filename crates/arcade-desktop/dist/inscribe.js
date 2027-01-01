@@ -377,10 +377,13 @@ const INSC = (() => {
       a.err ? h("p", { class: "note warn" }, a.err) : ""));
   }
 
+  // (Two draws under way, such as another coin picked and a page asked for at once: the later one is what stays.)
+  let drawing = 0;
   async function drawInscribe() {
-    const box = $("insc-v-inscribe");
+    const box = $("insc-v-inscribe"), mine = ++drawing;
     if (st.chain === "arctest") { drawArcade(box); return; }
     const have = await chainsHere();
+    if (mine !== drawing) return;
     if (!have.length) {
       box.replaceChildren(h("p", { class: "note warn" }, "No chain that takes ord inscriptions from here is installed or borrowed. Add Dogecoin, Pepecoin, DigiByte, Flopcoin, Wojakcoin, Shibacoin, Bellscoin, Luckycoin, Litecoin, Bitcoin or Junkcoin under Chains & Coins."));
       return;
@@ -1159,12 +1162,25 @@ const INSC = (() => {
     }
     if (site.files.some((x) => x.path === "/index.html")) site.entry = "/index.html";
     drawHelper();
+    await lookSite();
+  }
+  // Each file looked up by its bytes on the chain picked now. (Another one picked meanwhile looks again: siteMoved.)
+  async function lookSite() {
+    const chain = st.chain;
     await Promise.all(site.files.filter((x) => x.state === "checking").map(async (x) => {
       x.sha = await shaHex(x.bytes);
-      try { const r = await findSha(x.sha); x.found = r.found ? String(r.id) : null; } catch { x.found = null; }
-      x.state = "done";
+      let found = null;
+      try { const r = await findSha(x.sha); found = r.found ? String(r.id) : null; } catch { /* lookup not here */ }
+      if (st.chain === chain) { x.found = found; x.state = "done"; }
     }));
     drawHelper();
+  }
+  // Another coin picked: an id, a name's holder and a library found on the one before mean nothing here (a deploy naming
+  // them would be paid for and show nothing). The files are kept, and looked up again.
+  function siteMoved() {
+    Object.assign(site, { state: null, prev: null, lstate: null, mounts: [], shelf: null });
+    for (const x of site.files) { x.found = null; x.state = "checking"; }
+    if (site.files.length) lookSite();
   }
   // Asked for with the Check button (or Enter), not while the name is being typed: half a name was looked up, and the page
   // drawn again under the typing.
@@ -1192,9 +1208,11 @@ const INSC = (() => {
   }
   function siteFlow(kind) {
     if (!CHAINS[st.chain]) return [notHere()];
-    if (site.kind !== kind) Object.assign(site, { kind, files: [], mounts: [], state: null, name: "", legacy: false, lid: "", lstate: null });
+    if (site.kind !== kind) Object.assign(site, { kind, files: [], mounts: [], state: null, name: "", legacy: false, lid: "", lstate: null, kiko: false });
     const lib = kind === "library";
     const parts = [];
+    // Filled in by Kiko (fill, below): said above everything, for the coin picked now, while her files are here.
+    if (site.kiko && site.files.length) parts.push(h("p", { class: "note", id: "insc-kiko-note" }, `Kiko filled this page in. Look at the name and the files, then press 4. Check the cost. ${CHAINS[st.chain]} ${realCoins(st.chain) ? "is real money" : "coins are test coins, with no price"}. Nothing is paid until you press Yes there.`));
     // 1. Name.
     const nm = h("input", { type: "text", value: site.name, placeholder: lib ? "optional, e.g. three.dgb" : `yours.${endingsOf(st.chain)[0]}`,
       onkeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); checkSiteName(); } },
@@ -2774,7 +2792,7 @@ const INSC = (() => {
     drawPicker();
     drawWallet();
     // Another coin since the Inscribe view was drawn (build draws it once): drawn again for it.
-    if (st.drawn !== st.chain) { st.drawn = st.chain; hs.files = []; drawInscribe(); drawHelper(); }
+    if (st.drawn !== st.chain) { st.drawn = st.chain; hs.files = []; siteMoved(); drawInscribe(); drawHelper(); }
     // The coin's file limit, asked once: the Files page's hint is drawn again with it.
     if (st.chain && !maxes[st.chain]) loadMax(st.chain).then(() => { if (maxes[st.chain] && maxes[st.chain] !== MAX_DEFAULT) drawFlow(false); });
     try {
@@ -2797,7 +2815,53 @@ const INSC = (() => {
     if (kind === "dune") goMode("dunes", "mint"); else if (k === "doge") goMode("drc20", "mint"); else goMode("token", "mint");
     if (typeof goTab === "function") goTab("inscribe");
   }
-  return { refresh, canMint, mintFrom };
+  // From Kiko (kiko.js): a page of the Inscribe view opened on chain `k` with what the person asked for typed in, as they
+  // would have typed it: `v` is a name, a ticker, how many items, or a website's {name, files: [{name, bytes}]}. Nothing is
+  // priced, signed or sent from here: Check and Yes are the person's. Answers "", or why it wasn't done.
+  async function fill(page, k, v) {
+    const name = CHAINS[k] || k;
+    // (ARCADE testnet has names of its own, on a page of its own: drawArcade.)
+    if (k === "arctest" && page === "names") {
+      switchTo(k);
+      if (picked()?.key !== k) return "ARCADE testnet isn't on this arcade yet. Open Chains & Coins and tick Borrow beside it first.";
+      goTab("inscribe");
+      await refresh();
+      Object.assign(arcSt, { mode: "name", name: v, quote: null, done: null, err: "" });
+      show("inscribe"); await drawInscribe();
+      return "";
+    }
+    if (!(await chainsHere()).includes(k)) return `${name} isn't on this arcade yet. Open Chains & Coins and tick Borrow beside it first.`;
+    if (page === "mint" && !canMint(k, "token")) return `Tokens on ${name} can't be minted from here.`;
+    switchTo(k);
+    if (picked()?.key !== k) return `${name} couldn't be picked just now. Try again in a moment.`;
+    goTab("inscribe");
+    await refresh();
+    // (The coin's file limit, before the page is drawn: it draws the page again when it comes, and what is typed in would go.)
+    if (!maxes[k]) await loadMax(k);
+    if (page === "site") Object.assign(site, { kind: "site", name: v.name, files: [], entry: "/index.html", mounts: [], state: null, prev: null, legacy: false, lid: "", lstate: null, kiko: true });
+    if (page === "collection") {
+      col.supply = v;
+      // (Five kinds of parts to begin with, the last one missing from some items: all of it can be changed there.)
+      if (!col.layers.length) col.layers = ["background", "body", "eyes", "mouth", "hat"].map((n) => ({ name: n, traits: [], optional: n === "hat" ? 0.4 : 0 }));
+    }
+    st.mode = page;
+    if (page === "mint") {
+      st.pickMint = { k, kind: "token", id: v };
+      if (k === "doge") { st.mode = "drc20"; st.drcSub = "mint"; } else { st.mode = "token"; st.tokSub = "mint"; }
+    }
+    show("inscribe");
+    await drawInscribe();
+    if (page === "names") { const f = document.querySelector("#insc-flow .insc-nname"); if (f) { f.value = v; f.oninput(); } }
+    if (page === "site") {
+      await addSiteFiles(v.files.map((f) => ({ f: new File([f.bytes], f.name), path: f.name })));
+      await checkSiteName();
+      $("insc-kiko-note")?.scrollIntoView({ block: "start" });
+      return "";
+    }
+    $("insc-v-inscribe").scrollIntoView({ block: "start" });
+    return "";
+  }
+  return { refresh, canMint, mintFrom, fill, takes: (k) => !!CHAINS[k], endingOf: (k) => endingsOf(k)[0] };
 })();
 
 async function refreshInscribe() { await INSC.refresh(); }

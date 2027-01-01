@@ -24,7 +24,10 @@
   const chainKeys = () => [...new Set([...CHAINS.map((c) => c.key), ...CHAIN_KEYS])];
 
   // --- printing ----------------------------------------------------------------------------------------------------
+  // What a line of Kiko's prints, for her (null: not her line). What is typed (cmd: echoes, answers) isn't in it.
+  let heard = null;
   function print(text, cls) {
+    if (cls !== "cmd") heard?.push(text);
     const d = document.createElement("div");
     if (cls) d.className = cls;
     d.textContent = text;
@@ -34,7 +37,7 @@
     return d;
   }
   // A block of text: wrapped, except a table (tbl), which keeps its columns and scrolls sideways.
-  function block(text, cls) { const p = document.createElement("pre"); if (cls) p.className = cls; p.textContent = text.replace(/\n$/, ""); out.append(p); out.scrollTop = out.scrollHeight; return p; }
+  function block(text, cls) { heard?.push(text); const p = document.createElement("pre"); if (cls) p.className = cls; p.textContent = text.replace(/\n$/, ""); out.append(p); out.scrollTop = out.scrollHeight; return p; }
 
   // --- words -------------------------------------------------------------------------------------------------------
   function tokenize(line) {
@@ -83,6 +86,14 @@
     try { const v = JSON.parse(s); if (typeof v !== "string") return v; } catch {}
     return s;
   }
+  function legOf(k, s) {
+    const m = /^\s*(\d+(?:\.\d{1,8})?)\s*([a-z0-9]+)\s*$/i.exec(s), ch = m && m[2].toLowerCase();
+    // (The chain, not the ticker: ARCADE may be the test chain's or the main one's.)
+    if (!m || !chainKeys().includes(ch)) throw new Error(`${k}: an amount and its chain's short name, such as "10 arctest" or "100 dgbtest" (chains.list), or the leg as JSON`);
+    const n = coinAmount(m[1] + ch, ch);
+    if (!n) throw new Error(`${k}: ${m[1]} is no amount to swap`);
+    return { chain: ch, kind: "coin", amount: String(n) };
+  }
   const reqd = (p) => p.required === true || p.one_of_required === true;
   function bareOrder(schema) {
     const ok = (p) => !["send", "client_ref"].includes(p.name) && (!p.one_of || p.one_of[0] === p.name);
@@ -91,10 +102,11 @@
   function buildArgs(c, words) {
     const schema = c.schema || [], of = (k) => schema.find((p) => p.name === k);
     const args = {}, bare = [];
+    const once = (k) => { if (k in args) throw new Error(`${k} is given twice`); };
     for (const w of words) {
       const i = w.indexOf("=");
       const k = i > 0 ? w.slice(0, i) : "";
-      if (k && of(k)) { try { args[k] = valueOf(w.slice(i + 1), of(k).type); } catch (e) { throw new Error(`${k}: ${e.message}`); } }
+      if (k && of(k)) { once(k); try { args[k] = valueOf(w.slice(i + 1), of(k).type); } catch (e) { throw new Error(`${k}: ${e.message}`); } }
       else if (k && /^[a-z_]+$/.test(k)) throw new Error(`${c.method} has no parameter ${k} (it takes: ${schema.map((p) => p.name).join(", ") || "nothing"})`);
       else bare.push(w);
     }
@@ -108,6 +120,8 @@
       if (n === null) throw new Error(`${p.name}: ${args[p.name]} is not an amount (satoshis, or coins with the ticker: 1.5PEP)`);
       args[p.name] = n;
     }
+    // One side of a swap (swap.place, swap.take): "10 arctest" is 10 coins of that chain, by the chain's own short name.
+    if (/^swap\.(?:place|take)$/.test(c.method)) for (const k of ["give", "get"]) if (typeof args[k] === "string") args[k] = legOf(k, args[k]);
     const missing = schema.filter((p) => p.required === true && !(p.name in args)).map((p) => p.name);
     if (missing.length) throw new Error(`${c.method} needs ${missing.join(", ")} (help ${c.method})`);
     return args;
@@ -133,11 +147,16 @@
         const flat = (y) => typeof y !== "object" || y === null || Array.isArray(y);
         const cols = FIRST_COLS.filter((k) => v.some((x) => k in x && flat(x[k])));
         for (const x of v) for (const [k, y] of Object.entries(x)) if (!cols.includes(k) && (typeof y !== "object" || y === null || Array.isArray(y)) && cols.length < 8) cols.push(k);
-        const shown = v.slice(0, 200);
-        const w = cols.map((c) => Math.max(c.length, ...shown.map((x) => cell(x[c]).length)));
+        // What a wallet holds (market.holdings): the coins first, then their tokens, each amount as people count it (the
+        // answer counts coins and divisible tokens in their smallest unit, and DigiDollars in cents).
+        const held = v.every((x) => x.kind && x.network && "amount" in x);
+        const shown = (held ? [...v].sort((a, b) => (b.kind === "coin") - (a.kind === "coin")) : v).slice(0, 200);
+        const amount = (x) => (!Number.isInteger(x.amount) ? cell(x.amount) : x.kind === "coin" ? `${coinNum(x.amount)} ${(typeof TICKERS !== "undefined" && Object.hasOwn(TICKERS, x.network) && TICKERS[x.network]) || x.name || ""}`.trim() : x.unit_cents ? `$${(x.amount / x.unit_cents).toFixed(2)}` : x.divisible ? coinNum(x.amount) : String(x.amount));
+        const at = (x, c) => (held && c === "amount" ? amount(x) : cell(x[c]));
+        const w = cols.map((c) => Math.max(c.length, ...shown.map((x) => at(x, c).length)));
         const row = (cells) => pad + cells.map((c, i) => c.padEnd(w[i])).join("  ").trimEnd() + "\n";
         let s = row(cols.map((c) => c.toUpperCase()));
-        for (const x of shown) s += row(cols.map((c) => cell(x[c])));
+        for (const x of shown) s += row(cols.map((c) => at(x, c)));
         if (v.length > shown.length) s += `${pad}… ${v.length - shown.length} more (--json for all)\n`;
         return s;
       }
@@ -226,22 +245,32 @@
   }
 
   // --- asking ------------------------------------------------------------------------------------------------------
+  // (halted: Kiko was told to stop; nothing more of her line is asked. wake: ends a sleep.)
+  let halted = false, hers = false, wake = null;
   function ask(question) {
+    if (halted) return Promise.resolve(false);
     print(question + "  Type yes to go on, anything else stops.", "ask");
     ps.textContent = "yes?>"; ps.classList.add("asking");
     inp.focus();
+    // (Kiko's panel says what she waits for.)
+    if (hers) document.dispatchEvent(new CustomEvent("kiko-waits", { detail: true }));
     return new Promise((res) => { asking = res; });
   }
   function answer(text) {
     const res = asking; asking = null; ps.textContent = "arcade>"; ps.classList.remove("asking");
+    if (hers) document.dispatchEvent(new CustomEvent("kiko-waits", { detail: false }));
     print((text ? "yes?> " : "") + text, "cmd");
     res(/^yes$/i.test(text.trim()));
+    // (close or exit typed at the question: a no, and the Terminal closes as it does at its own prompt.)
+    if (/^(?:close|exit)$/i.test(text.trim())) shut();
   }
+  const shut = () => { if (pane) dock(false); document.querySelector(`nav button[data-tab="${lastTab}"]`)?.click(); };
   const clientRef = () => "term-" + Date.now().toString(16) + "-" + Math.random().toString(16).slice(2, 10);
   const shown = (a) => Object.entries(a).map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`).join(" ");
   const show = (v, json, chain, coinAmt) => block(json ? JSON.stringify(v, null, 2) : readable(v, 0, chain, coinAmt), Array.isArray(v) && !json ? "tbl" : "");
 
-  async function runCommand(c, words, json) {
+  // asked: the person has said yes to this very line already (Kiko's, below); a send is still built and shown first.
+  async function runCommand(c, words, json, asked = false) {
     const args = buildArgs(c, words);
     const takes = (k) => (c.schema || []).some((p) => p.name === k);
     const chain = typeof args.chain === "string" ? args.chain : null;
@@ -267,7 +296,7 @@
     if (c.confirm === "sign" || c.confirm === "danger" || c.confirm === "secret") {
       const why = { sign: "signs and broadcasts", danger: "changes something not easily undone", secret: "shows or takes secrets (12 words, keys): make sure no one else sees this screen" }[c.confirm];
       const what = c.confirm === "secret" ? c.method : `${c.method} ${shown(args)}`;
-      if (!(await ask(`${what} ${why}.`))) { print("Not done.", "warn"); return; }
+      if (!asked && !(await ask(`${what} ${why}.`))) { print("Not done.", "warn"); return; }
       if (c.confirm === "sign" && takes("client_ref") && !args.client_ref) args.client_ref = clientRef();
       if (c.confirm === "sign") { show(await sending(args), json, chain, coinAmt); return; }
     }
@@ -292,7 +321,9 @@
     ["view chain <key>", "pick the chain every tab follows"],
     ["view explorer [chain] <page> [id]", "an Explorer page: block 1000, tx <txid>, address <a>, …"],
     ["view browse <address>", "the Browser at an address (pond.arcade, an inscription id, …)"],
-    ["view app <name or id>", "open an installed app in its own window"],
+    ["view app <name or id>", "open an installed app in its own window (several of one name: asked which, by id)"],
+    ["view store [words]", "the App Store, searched: each app with its publisher, chain and id"],
+    ["view install <id>", "install an app from the App Store (asked first: its name, publisher and chain)"],
     ["view look <theme or default>", "wear an installed theme (the window reloads)"],
     ["view read [n]", "the shown tab's text (first n lines, 120)"],
     ["view buttons", "the shown tab's buttons, numbered"],
@@ -326,6 +357,32 @@
     if (!(c.installed || c.borrowed)) throw new Error(`${c.name} is neither installed nor borrowed here`);
     window.arcadeExplorer?.pickKey?.(k);
   }
+  // --- which app: a name isn't enough, since anybody can publish another app of the same name --------------------------
+  const SAIDNO = "Not done: the person said no.";
+  // (A name is its publisher's words: shown in one line, without marks that hide or turn text.)
+  const plainName = (t, n = 60) => cut(String(t ?? "").replace(/[\p{C}\p{Zl}\p{Zp}\s]+/gu, " ").trim(), n);
+  const nameOf = (a) => plainName(a.card?.name) || "(no name)";
+  const byOf = (a) => `${a.creator_tag ? "@" + plainName(a.creator_tag, 40) + " " : ""}(${a.creator || a.owner || "publisher unknown"})`;
+  const appLine = (a) => `"${nameOf(a)}"${a.card?.version ? " v" + plainName(a.card.version, 16) : ""} by ${byOf(a)} on ${plainName(a.chain_name || a.chain)}`;
+  const appWarn = (a) => [a.flag ? "! " + plainName(a.flag, 200) : "", a.withdrawn ? "! withdrawn by its publisher" : "", a.trust?.level && a.trust.level !== "green" ? "! " + plainName(a.trust.note || "only one arcade vouches for it", 200) : ""].filter(Boolean);
+  const appRows = (list) => list.map((a) => `  ${appLine(a)}${a.installed ? ", installed" : ""}\n    id ${plainName(a.id, 200)}${appWarn(a).map((w) => "\n    " + w).join("")}`).join("\n");
+  const appsNamed = (list, q) => { const n = q.trim().toLowerCase(); return list.filter((a) => nameOf(a).toLowerCase() === n); };
+  async function storeApps(q) { const r = await api("apps.store", { q: q || "", chain: "" }); return (r?.apps || []).filter((a) => a && a.id); }
+  /** The one app `q` means: by its id, or by a name no other app here has. Several: which, for the person to say. */
+  function oneApp(list, q) {
+    const n = q.trim().toLowerCase(), byId = list.find((a) => String(a.id).toLowerCase() === n);
+    if (byId) return byId;
+    let hit = appsNamed(list, q);
+    if (!hit.length) hit = list.filter((a) => nameOf(a).toLowerCase().includes(n));
+    if (hit.length > 1) throw new Error(`${hit.length} apps go by "${plainName(q)}". Say which one, by its id:\n${appRows(hit.slice(0, 12))}`);
+    return hit[0] || null;
+  }
+  /** Everything that tells an app from another, for a yes: its name, publisher, chain, id, warnings, and its namesakes. */
+  function appIs(a, list) {
+    const same = appsNamed(list, nameOf(a)).filter((x) => x.id !== a.id);
+    return [`  Name       ${nameOf(a)}${a.card?.version ? "  (version " + plainName(a.card.version, 16) + ")" : ""}`, `  Publisher  ${byOf(a)}`, `  Chain      ${plainName(a.chain_name || a.chain)}`, `  Id         ${plainName(a.id, 200)}`,
+      ...appWarn(a).map((w) => "  " + w), ...(same.length ? [`  ! ${same.length} other app${same.length === 1 ? " has" : "s have"} this name: ${same.slice(0, 4).map((x) => `${byOf(x)} on ${plainName(x.chain_name || x.chain)}`).join("; ")}`] : [])].join("\n");
+  }
   async function view(w) {
     const [sub, ...rest] = w;
     if (!sub) {
@@ -344,13 +401,37 @@
     }
     if (sub === "browse" && rest.length) { goTabK("browse"); await window.arcadeBrowse?.go(rest.join(" ")); return print(`Browser: ${rest.join(" ")}`, "ok"); }
     if (sub === "app") {
-      const q = rest.join(" ").toLowerCase(); if (!q) throw new Error("view app <name or id>");
-      const list = (await api("apps.installed")) || [];
-      const a = list.find((x) => String(x.id).toLowerCase() === q || (x.card?.name || "").toLowerCase() === q) || list.find((x) => (x.card?.name || "").toLowerCase().includes(q));
-      if (!a) throw new Error(`no installed app ${q} (apps.installed)`);
+      const q = rest.join(" ").trim(); if (!q) throw new Error("view app <name or id>");
+      const list = (await api("apps.installed")) || [], a = oneApp(list, q);
+      if (!a) {
+        // Not installed: where it can be got, never something else in its place.
+        const store = appsNamed(await storeApps(q), q);
+        throw new Error(`no installed app ${plainName(q)}.${store.length ? ` The App Store has:\n${appRows(store)}\nview install <id> installs one.` : " view store <words> looks in the App Store."}`);
+      }
+      // Kiko's: the person sees which app this is, by everything that tells it from another of its name.
+      if (hers && !(await ask(`Kiko wants to open this app:\n${appIs(a, list)}\n`))) throw new Error(SAIDNO);
       const l = await api("apps.launch", { chain: a.chain, txid: a.txid });
       await invoke("open_app", { id: l.id, title: l.title, frame: l.frame });
-      return print(`Opened ${l.title || a.card?.name}.`, "ok");
+      if (l.caution) print(`! ${l.caution}`, "warn");
+      if (l.withdrawn) print(`Its publisher has withdrawn it${l.withdrawn.reason ? ": " + plainName(l.withdrawn.reason, 200) : "."}`, "warn");
+      return print(`Opened ${appLine(a)}.`, "ok");
+    }
+    if (sub === "store") {
+      const q = rest.join(" ").trim();
+      goTabK("apps"); document.querySelector('#ap2-views button[data-v="store"]')?.click();
+      const box = $("ap2-q"); if (box) { box.value = q; box.dispatchEvent(new Event("input", { bubbles: true })); }
+      const list = await storeApps(q);
+      if (!list.length) return print(q ? `The App Store has no app for ${plainName(q)}.` : "The App Store is empty here.", "warn");
+      return block(appRows(list.slice(0, 12)) + (list.length > 12 ? `\n… ${list.length - 12} more, on the screen` : ""));
+    }
+    if (sub === "install") {
+      const q = rest.join(" ").trim(); if (!q) throw new Error("view install <id> (view store <words> lists apps with their ids)");
+      const list = await storeApps(q.includes(":") ? q.split(":").pop() : q), a = oneApp(list, q);
+      if (!a) throw new Error(`the App Store has no app ${plainName(q)} (view store <words>)`);
+      if (a.installed) return print(`Installed already: ${appLine(a)}. view app ${plainName(a.id, 200)} opens it.`, "ok");
+      if (!(await ask(`${hers ? "Kiko wants to install" : "Install"} this app:\n${appIs(a, list)}\nIt follows its publisher's updates.`))) { if (hers) throw new Error(SAIDNO); return print("Not installed.", "warn"); }
+      await api("apps.install", { chain: a.chain, txid: a.txid });
+      return print(`Installed ${appLine(a)}. view app ${plainName(a.id, 200)} opens it.`, "ok");
     }
     if (sub === "look") {
       const q = rest.join(" ").toLowerCase(); if (!q) throw new Error("view look <theme name or default>");
@@ -451,14 +532,39 @@
     hist = kept; hIdx = hist.length;
     store.set(HIST, hist);
   }
-  async function run(line) {
+  // What people write: in a line of Kiko's its spaces and apostrophes belong to it, quoted or not (text=You've been great).
+  const PROSE = ["text", "memo", "note", "bio", "about", "message", "title", "description", "reason", "comment"];
+  /** Her line's words: a value of free text runs to the next argument of this command, or to the end. */
+  function proseWords(line) {
+    const name = /^\s*([a-z0-9_.]+)(?=\s)/i.exec(line)?.[1], sc = BY.get(name)?.schema;
+    if (!sc) return tokenize(line);
+    const names = sc.map((p) => p.name), first = new RegExp(`\\s(${sc.filter((p) => PROSE.includes(p.name) && /string/.test(p.type || "string")).map((p) => p.name).join("|") || "(?!)"})=`).exec(line);
+    if (!first) return tokenize(line);
+    const at = first.index, from = at + first[0].length;
+    let rest = line.slice(from), tail = "";
+    const q = rest[0];
+    // Quoted and closed before the next argument (or the end): as it is typed everywhere else.
+    if ((q === '"' || q === "'") && new RegExp(`^${q}(?:[^${q}\\\\]|\\\\.)*${q}(?=\\s|$)`).test(rest)) return tokenize(line);
+    // (chain= and the like after it are arguments; a word such as a=b in the text is text.)
+    const next = new RegExp(`\\s(?:(?:${names.join("|")})=|--json(?:\\s|$))`).exec(rest);
+    if (next) { tail = rest.slice(next.index); rest = rest.slice(0, next.index); }
+    let v = rest.trim();
+    if (/^(["'])[^]*\1$/.test(v) && v.length > 1) v = v.slice(1, -1);
+    return [...tokenize(line.slice(0, at)), first[1] + "=" + v, ...(tail ? proseWords(name + tail).slice(1) : [])];
+  }
+  // The words of a line, and whether its answer is wanted as JSON.
+  function wordsOf(line, prose = false) {
+    let json = jsonDefault;
+    return { words: (prose ? proseWords(line) : tokenize(line)).filter((w) => (w === "--json" ? ((json = true), false) : true)), json };
+  }
+  // kiko: her line's own { words, json, asked }, as they were decided on (never read from the line again).
+  async function run(line, kiko = null) {
     line = line.trim();
     if (!line || line.startsWith("#")) return true;
-    print("arcade> " + line, "cmd");
-    let words;
-    try { words = tokenize(line); } catch (e) { print(e.message, "bad"); return false; }
-    let json = jsonDefault;
-    words = words.filter((w) => (w === "--json" ? ((json = true), false) : true));
+    if (!kiko) print("arcade> " + line, "cmd");
+    let read;
+    try { read = kiko || wordsOf(line); } catch (e) { print(e.message, "bad"); return false; }
+    const { words, json } = read;
     if (words.some((w) => w === "--yes" || w === "-y")) { print("--yes is for the arcade command line; the window always asks.", "bad"); return false; }
     const [name, ...rest] = words;
     const keep = () => {
@@ -473,11 +579,11 @@
         case "clear": case "cls": out.replaceChildren(); return true;
         case "history": block(hist.slice(-(Number(rest[0]) || 50)).map((l, i, a) => String(hist.length - a.length + i + 1).padStart(4) + "  " + l).join("\n") || "(empty)"); return true;
         case "json": jsonDefault = rest[0] !== "off"; print(`Answers as ${jsonDefault ? "JSON" : "text"}.`, "dim"); return true;
-        case "sleep": await new Promise((r) => setTimeout(r, Math.min(Number(rest[0]) || 1, 3600) * 1000)); return true;
+        case "sleep": await new Promise((r) => { const t = setTimeout(r, Math.min(Number(rest[0]) || 1, kiko ? 60 : 3600) * 1000); wake = () => { clearTimeout(t); r(); }; }); wake = null; return true;
         case "echo": print(rest.join(" ")); return true;
         case "dock": dock(true); return true;
         case "undock": dock(false); return true;
-        case "close": case "exit": if (pane) dock(false); document.querySelector(`nav button[data-tab="${lastTab}"]`)?.click(); return true;
+        case "close": case "exit": shut(); return true;
         case "view": case "open": await view(rest); return true;
       }
       const c = BY.get(name);
@@ -486,7 +592,7 @@
         print(`No command ${name}.${near.length ? " Did you mean: " + near.join(", ") + "?" : " help lists them."}`, "bad");
         return false;
       }
-      await runCommand(c, rest, json);
+      await runCommand(c, rest, json, !!kiko?.asked);
       return true;
     } catch (e) {
       print(e.message || String(e), "bad");
@@ -502,7 +608,7 @@
 
   // --- completion and hints ----------------------------------------------------------------------------------------
   const BUILTINS = ["help", "clear", "history", "json", "sleep", "echo", "dock", "undock", "close", "view", "open"];
-  const VIEW_SUBS = ["tabs", "chain", "explorer", "browse", "app", "look", "read", "buttons", "fields", "click", "fill", "scroll"];
+  const VIEW_SUBS = ["tabs", "chain", "explorer", "browse", "app", "store", "install", "look", "read", "buttons", "fields", "click", "fill", "scroll"];
   function candidates(before) {
     let words; try { words = tokenize(before); } catch { return { stem: "", list: [] }; }
     const ends = /\s$/.test(before) || !before;
@@ -615,5 +721,128 @@
   cleanHist();
   if (store.get(DOCK, false)) { dock(true); greet(); }
 
-  window.arcadeTerminal = { open, dock: () => dock(true), undock: () => dock(false), docked, run: (l) => script(String(l).split(/\r?\n/)), parse: { tokenize, coinAmount, valueOf, buildArgs, readable } };
+  // --- Kiko's lines (kiko.js, when she is on and told to do it) ---------------------------------------------------
+  // She types one line at a time here, shown as kiko> with what it printed. Whoever runs her model gives the orders, so
+  // only the plain reads below run at once: any other line is asked of the person first, shown whole, and only their typed
+  // yes at this prompt runs it (she has no way to answer). A send is then built, shown and asked as for anyone. She never
+  // runs a command that takes or shows secrets, and never reads or fills the window's fields (they may hold a password).
+  // What a line printed goes back to her (and so to the model's seller), cut short, unless it looks like wallet words or a
+  // private key. Reads that tell of the person (messages, contacts, groups, folders, addresses, a tab's text) are asked.
+  const KIKO_READS = new Set(["status", "start.status", "update.status", "chains.list", "chains.status", "chains.queue", "chains.offers", "chains.default",
+    "market.holdings", "borrow.status", "tx.status", "tx.fee", "inscribe.status", "inscribe.estimate", "ord.inscribe_status", "ord.inscribe_estimate",
+    "mine.status", "stake.status", "arc.status", "arc.block", "arc.pool", "arc.earning", "tag.check", "tag.resolve", "dunes.name_check",
+    "explorer.summary", "explorer.blocks", "explorer.block", "explorer.tx", "explorer.address", "explorer.tag", "explorer.name", "explorer.token",
+    "explorer.tokens", "explorer.search", "explorer.find_sha"]);
+  const KIKO_WINDOW = ["view <tab> [chain]  show a tab: home, wallet, apps, messages, explorer, browse, chains, options",
+    "view store <words>  open the App Store on a search; it prints each app with its publisher and id", "view app <name or id>  open an installed app in its own window  [asks]", "view install <id>  install an app, by the id view store printed  [asks]"];
+  const KIKO_VIEWS = ["", "tabs", "chain", "explorer", "scroll"];
+  // The 12 words are on the screen (a new wallet's, or Options' Back up).
+  const wordsShown = () => [...document.querySelectorAll(".phrase, .o-bk-words")].some((e) => visible(e) && e.textContent.trim());
+  // Her line's words as shown and asked: one that isn't plain in quotes, what can't be seen in it (a line break, a mark
+  // that turns the text around) as its code.
+  const lineShown = (w) => w.map((x) => (/^[^\s"'\p{C}]+$/u.test(x) ? x : JSON.stringify(x))).join(" ")
+    .replace(/[\p{C}\p{Zl}\p{Zp}]/gu, (c) => "\\u{" + c.codePointAt(0).toString(16) + "}");
+  /** Her swap offer in plain words, for the yes (thrown when it is none). */
+  function offerIs(words) {
+    const a = buildArgs(BY.get("swap.place"), words.slice(1));
+    const leg = (l) => {
+      if (l?.kind !== "coin" || !/^\d+$/.test(l.amount || "") || Object.keys(l).some((k) => !["chain", "kind", "amount", "asset"].includes(k))) throw new Error('Kiko offers coins only: swap.place give="10 arctest" get="100 dgbtest". The Swap app does the rest.');
+      return `${coinNum(Number(l.amount))} ${TICKERS[l.chain] || l.chain} (${CHAINS.find((c) => c.key === l.chain)?.name || l.chain}${/test/.test(l.chain) ? ", test coins" : ", REAL coins"})`;
+    };
+    return `Kiko wants to place a swap offer for you:\n  You give  ${leg(a.give)}\n  You get   ${leg(a.get)}\nAnybody may take it, whole, until you cancel it in the Swap app (My orders). Your side is then locked by itself, without asking again, and network fees come on top. Keep this arcade on until a swap has finished.\n`;
+  }
+  // What becomes of her line, by its words: { no: why it isn't run } or { ask: whether the person is asked first }.
+  function kikoRule(w) {
+    const name = w[0], sub = (w[1] || "").toLowerCase(), c = BY.get(name);
+    if (w.some((x) => x === "--yes" || x === "-y")) return { no: "--yes isn't taken here; the person answers every ask." };
+    // (key= with a chain's own short name says which chain, no secret.)
+    // An offer from this wallet's own coins takes no key: the arguments that do are never hers.
+    const offer = name === "swap.place" && !w.some((x) => /^(?:key|payout|payout_dd|maker_fee)=/.test(x)) && w.slice(1).every((x) => /^(?:give|get)=/.test(x));
+    if (offer) return { ask: true, swap: true };
+    // By a transaction id nobody can tell one app from another: the window's own commands say which it is.
+    if (/^apps\.(?:install|launch|open)$/.test(name || "")) return { no: "use view install <id> or view app <id>: they show the person which app it is, and by whom. view store <words> lists apps with their ids." };
+    const told = w.filter((x) => !(/^key=[a-z0-9]{2,12}$/.test(x) && Object.hasOwn(TICKERS, x.slice(4))));
+    if ((c && (c.confirm === "secret" || (c.schema || []).some((p) => p.secret))) || SECRET_WORDS.test(told.join(" ")) || secretLine(told.join(" "), true))
+      return { no: `${name} takes or shows secrets (12 words, keys, passwords). The person runs it themselves, here or in its tab.` };
+    // (Whoever runs her model gives these lines: what she remembers is the person's to read and change, in Options.)
+    if (/^kiko\./.test(name || "")) return { no: "what Kiko remembers is kept, read and deleted by the person: Options, Kiko." };
+    if (name === "view" || name === "open") {
+      if (sub === "fields" || sub === "fill") return { no: "Kiko doesn't read or fill the window's fields. Ask the person to type it." };
+      if ((sub === "read" || sub === "buttons") && wordsShown()) return { no: "wallet words are on the screen. The person puts them away first." };
+      // (A click and a look ask by themselves, saying which button or theme it is.)
+      // (So do an app opened and one installed.)
+      if (["click", "look", "app", "install"].includes(sub)) return { ask: false };
+      if (sub === "store") return { ask: false };
+      return { ask: !(KIKO_VIEWS.includes(sub) || (tabOf(sub) && !(sub === "browse" && w.length > 2))) };
+    }
+    if (c) return { ask: !(KIKO_READS.has(name) && c.confirm === "" && (c.needs === "public" || c.needs === "read")) };
+    if (name === "help" || name === "?" || name === "sleep") return { ask: false };
+    return BUILTINS.includes(name) ? { ask: true } : { no: `there is no command ${name} (help lists them).` };
+  }
+  // The Terminal brought back where the person sees it: they may have closed it, gone to another tab, or shut its window
+  // while she was at work or waited for their yes. It is the same one, with all that was printed.
+  function kikoShow() {
+    if (!pane && (onTab() !== "terminal" || !visible(box))) dock(true);
+    if (asking) inp.focus();
+  }
+  async function kikoLine(line) {
+    line = String(line || "").split(/\r?\n/)[0].trim();
+    if (!line || line.startsWith("#")) return { ok: false, text: "(empty line)" };
+    if (asking) { kikoShow(); return { ok: false, text: "Not run: the Terminal still waits for the person's own yes or no to an earlier line. Ask them to answer it there first." }; }
+    if (busy) return { ok: false, text: "The terminal is busy with another line; wait for it." };
+    busy = hers = true; halted = false;
+    const got = [];
+    let ok = false;
+    try {
+      await table();
+      const { words, json } = wordsOf(line, true);
+      const may = words.length ? kikoRule(words) : { no: "the line is empty." };
+      if (may.no) return { ok: false, text: "Not run: " + may.no };
+      kikoShow();
+      await greet();
+      print("kiko> " + lineShown(words), "kiko");
+      if (may.ask) {
+        const what = may.swap ? offerIs(words) : `Kiko wants to run: ${lineShown(words)}\n`;
+        if (!(await ask(what))) { print("Not done.", "warn"); return { ok: false, text: "Not done: the person said no." }; }
+        // (The screen may have changed while they thought about it.)
+        const now = kikoRule(words);
+        if (now.no) { print("Not run: " + now.no, "warn"); return { ok: false, text: "Not run: " + now.no }; }
+      }
+      heard = got;
+      ok = await run(line, { words, json, asked: may.ask });
+    } catch (e) {
+      return { ok: false, text: e.message || String(e) };
+    } finally { heard = null; busy = hers = halted = false; showHint(); }
+    const text = got.join("\n");
+    if (!window.arcadeKiko || window.arcadeKiko.secretIn(text)) return { ok, text: "(Not given to you: what it printed looks like wallet words or a private key. Go on without it.)" };
+    return { ok, text: text.length > 2400 ? text.slice(0, 2400) + `\n… (cut here: ${text.length - 2400} more characters that you can't see. What you look for may be in them: say so, or ask with a narrower line.)` : text };
+  }
+  // Whether her line would change something (a send, a setting, a click), by its words: not for somebody who only asked.
+  async function kikoChanges(line) {
+    await table();
+    let w; try { w = wordsOf(String(line).split(/\r?\n/)[0].trim(), true).words; } catch { return false; }
+    const c = BY.get(w[0]);
+    if (c) return !(c.confirm === "" && (c.needs === "public" || c.needs === "read"));
+    return ["view", "open"].includes(w[0]) && ["click", "look", "install"].includes((w[1] || "").toLowerCase());
+  }
+  // Her Stop: a line waiting for its yes isn't run, a sleep ends, and nothing more is asked for her.
+  function kikoStop() {
+    if (!hers) return;
+    halted = true;
+    if (asking) answer("");
+    wake?.();
+  }
+  // The commands a question may need, for her prompt: by name and area, with their parameters and what is asked first.
+  async function kikoCommands(q, n = 40) {
+    await table();
+    const ws = String(q || "").toLowerCase().match(/[a-z0-9_]{3,}/g) || [];
+    const score = (c) => ws.reduce((s, w) => s + (c.method.includes(w) ? 3 : 0) + ((c.area || "").toLowerCase().includes(w) ? 1 : 0) + ((c.summary || c.does || "").toLowerCase().includes(w) ? 1 : 0), 0);
+    // What the window itself does comes first when something is to be opened, shown or found.
+    const win = /\b(?:open|show|pull|bring|go to|launch|start|view|find|where|install|download|app|apps|store|screen|tab|page|window)\b/i.test(q) ? KIKO_WINDOW : [];
+    const sw = /\b(?:swap|trade|exchange|offer)\b/i.test(q) ? ['swap.place give="<amount> <chain>" get="<amount> <chain>"  offer coins for coins, e.g. swap.place give="10 arctest" get="100 dgbtest"  [asks]'] : [];
+    return [...win, ...sw, ...CMDS.map((c) => [score(c), c]).filter(([s, c]) => s > 0 && !kikoRule([c.method]).no).sort((a, b) => b[0] - a[0] || kikoRule([a[1].method]).ask - kikoRule([b[1].method]).ask).filter(([, c]) => !(sw.length && c.method === "swap.place")).slice(0, n)
+      .map(([, c]) => `${c.method} ${(c.schema || []).map((p) => p.name + (p.required ? "" : "?")).join(" ")}${kikoRule([c.method]).ask ? "  [asks" + (c.confirm ? ": " + c.confirm : "") + "]" : ""}`)];
+  }
+
+  window.arcadeTerminal = { open, dock: () => dock(true), undock: () => dock(false), docked, run: (l) => script(String(l).split(/\r?\n/)), kiko: { show: kikoShow, waits: () => !!(hers && asking), line: kikoLine, changes: kikoChanges, commands: kikoCommands, stop: kikoStop }, parse: { tokenize, coinAmount, valueOf, buildArgs, readable } };
 })();

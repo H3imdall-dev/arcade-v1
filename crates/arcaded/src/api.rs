@@ -281,7 +281,7 @@ pub fn dispatch(node: &Node, req: &Value) -> Result<Value, String> {
     let out = dispatch_inner(node, req);
     // A command that can change a chain or the wallet: chains.list's copy is made again.
     use crate::commands::Perm;
-    if crate::commands::find(cmd).is_some_and(|c| matches!(c.perm, Perm::Admin | Perm::Wallet | Perm::Local)) && cmd != "ui.link" && !cmd.starts_with("browse.saves") {
+    if crate::commands::find(cmd).is_some_and(|c| matches!(c.perm, Perm::Admin | Perm::Wallet | Perm::Local)) && cmd != "ui.link" && !cmd.starts_with("browse.saves") && !cmd.starts_with("kiko.memory") {
         crate::chains::list_changed(node);
     }
     out
@@ -1149,6 +1149,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "rpc.help" => Ok(crate::commands::help_for(s("method").filter(|m| !m.is_empty()).as_deref(), s("prefix").filter(|x| !x.is_empty()).as_deref())),
         "rpc.openapi" => Ok(crate::openapi::document_for(s("prefix").filter(|x| !x.is_empty()).as_deref())),
         "rpc.guide" => Ok(json!(crate::openapi::GUIDE)),
+        "docs.search" => crate::docsearch::search(&s("q").ok_or("q required")?, req["limit"].as_u64()),
         "events.since" => events_since(node, req),
         "chains.wait" => crate::explorer::chain_wait(node, req),
         "apikey.list" => Ok(crate::apikeys::list(node)),
@@ -1534,6 +1535,8 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
         "explorer.earn" => crate::arcsvc::earn_read(node, &req),
         // Keep this site (the Browser): this computer's own, never a mesh peer's (explorer.* is what peers ask).
         c @ ("browse.saves" | "browse.saves_set" | "browse.saves_pass" | "browse.saves_put" | "browse.saves_delete") => crate::sitesaves::command(node, c, &req),
+        c @ ("kiko.memory" | "kiko.memory_set" | "kiko.memory_save" | "kiko.memory_delete" | "kiko.memory_export" | "kiko.memory_import") => crate::kikomem::command(node, c, &req),
+        c @ ("kiko.speech" | "kiko.speech_set" | "kiko.hear") => crate::speechsvc::command(node, c, &req),
         c @ ("browse.keep_site" | "browse.kept_sites") => crate::namesites::browse(node, c, &req),
         c if c.starts_with("explorer.") => crate::explorer::handle_with(node, c, &req, req["img"] == "links"),
         c @ ("ledger.book" | "ledger.trades" | "ledger.pairs" | "market.holdings") => crate::marketsvc::handle(node, c, &req),
@@ -1647,6 +1650,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
             Ok(serde_json::json!({"blocks": hashes.len(), "via": how, "outcome": format!("{outcome:?}"), "seconds": t.elapsed().as_secs_f64()}))
         }
         "arc.keeper" => crate::arckeep::api(node, req),
+        "light.models" => crate::lightmodels::api(node, req),
         "arc.race" => crate::arcrace::api(node, req),
         "arc.parent" => crate::arcparent::api(node, req),
         "arc.children" => crate::arcparent::children(node),

@@ -7,6 +7,6 @@
   <key>NSCameraUsageDescription</key>
   <string>Apps you open in Arcade may use the camera for video in their rooms, after you turn on Camera &amp; microphone for that app.</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Apps you open in Arcade may use the microphone for voice in their rooms, after you turn on Camera &amp; microphone for that app.</string>
+  <string>Apps you open in Arcade may use the microphone for voice in their rooms, after you turn on Camera &amp; microphone for that app. Kiko, the helper, uses it when you press her microphone.</string>
 </dict>
 </plist>

@@ -180,6 +180,7 @@
         <p class="msg" id="w-send-msg"></p>
         <div id="w-confirm" class="warn" hidden>
           <div id="w-confirm-text"></div>
+          <div id="w-confirm-checks" hidden></div>
           <div class="row"><button class="primary" id="w-sendnow">Send</button><button id="w-cancel">Cancel</button></div>
         </div>
         <div id="w-tsends" class="wl-rows" hidden></div>
@@ -520,6 +521,37 @@
       <button id="o-look-store">Find themes…</button><button id="o-terminal" title="Every command by name, and the window steered by typing (also View → Terminal in a theme with menus, or Ctrl+`)">Terminal…</button></div>
     <p class="opt">Themes are apps from the App Store's Themes category. One changes how this window looks and is laid out (an application window with menus, or a desktop with windows and a taskbar), never what it does: every screen is still this one's. It is checked before it is worn: its text must be readable, and its style can only reach its own frame. This window keeps its own choice; the desktop app and each browser choose for themselves.</p>
     <p class="msg" id="o-look-msg"></p>
+    <h2 id="o-kiko">Kiko <span class="kiko-exp">Experimental</span></h2>
+    <div class="row"><label class="sw"><input type="checkbox" id="o-kiko-on"> Show Kiko, the arcade's experimental helper, on every screen</label></div>
+    <p class="opt warn"><b>Kiko is an experiment and gets things wrong.</b> In our last tests with hard questions from developers, about half of her answers were fully right. Before you approve a payment, check who gets it, how much and on which chain: it can't be undone. Try commands and code on a test chain first. Never write your 12 words, keys or passwords to her.</p>
+    <div class="row">Model <select id="o-kiko-model" title="Which model on the mesh answers for Kiko: Qwen4 35B and others of about that size or bigger"></select>
+      Spend at most <input type="number" id="o-kiko-cap" min="0" max="100" step="0.1" style="width:6em"> ARCADE a day</div>
+    <div class="row"><label class="sw"><input type="checkbox" id="o-kiko-term"> Let her use the Terminal to do things for you</label>
+      at most <input type="number" id="o-kiko-steps" min="1" max="30" step="1" style="width:4.5em"> steps a task</div>
+    <p class="opt">Kiko answers questions about this arcade (sending, inscribing, tokens, names and sites, apps, Arcade Git, models) with her skills pack and a model bought on the mesh, from the credit you bought at its seller in the Models app; each answer's cost shows under it. She is sent your question, the last few turns, which tab and coin are on screen, the parts of her pack that match and, if you turned her memory on, the notes that fit: never what you type in the window's fields, keys or 12 words. Whoever runs the model reads what is sent to it. With the Terminal on, she types commands there one at a time and reads what they print (that goes to the model too); each step is one paid answer. Plain reads (status, balances, chains, a transaction, help) run at once; anything else is asked of you in the Terminal, whole, and runs only if you type yes. Whoever runs the model gives those orders, so choose one from someone you trust: with the Terminal on, none is picked for you. She never runs commands that take or show 12 words, keys or passwords, and never reads or fills fields; what looks like 12 words or a private key isn't sent to the model. Without it she tells you the steps. She does nothing until you have read what she is and said yes, the first time you open her; Ctrl+K opens her.</p>
+    <div class="row"><label class="sw"><input type="checkbox" id="o-kiko-small"> Allow smaller models too (not recommended)</label></div>
+    <div id="o-kiko-smallrow" hidden>
+      <p class="opt warn">Kiko is made for Qwen4 35B and models of about that size or bigger. Smaller ones are wrong more often: they leave out steps, make up buttons and mix up amounts. Check everything they say.</p>
+      <div class="row"><label class="sw"><input type="checkbox" id="o-kiko-smallterm"> Let a smaller model use the Terminal (not recommended)</label></div>
+      <div class="row"><label class="sw"><input type="checkbox" id="o-kiko-smallpay"> Let her fill in payments, names, mints and pages with a smaller model (not recommended)</label></div>
+    </div>
+    <h3>Talk instead of typing</h3>
+    <div class="row"><label class="sw"><input type="checkbox" id="o-kiko-talk"> Speech to text: a microphone beside her box</label>
+      <select id="o-kiko-by" aria-label="Who turns your voice into words"></select></div>
+    <p class="opt" id="o-kiko-by-note"></p>
+    <p class="opt">Off by default. The microphone is on only from one press to the next, a minute at most. What was heard is put in her box for you to read, and nothing is sent until you press Ask.</p>
+    <div class="row">Your own speech program <input id="o-kiko-surl" placeholder="http://127.0.0.1:8080/v1" aria-label="Its address" style="flex:1;min-width:16em">
+      <input id="o-kiko-smodel" placeholder="Model (optional)" aria-label="Its model" style="width:10em">
+      <input id="o-kiko-skey" type="password" autocomplete="off" placeholder="Key, if it wants one" aria-label="Its key" style="width:10em">
+      <button class="small" id="o-kiko-ssave">Save</button></div>
+    <p class="opt">Any program with an OpenAI-style speech address works, such as whisper.cpp's server or a faster-whisper server. The recording goes there and nowhere else, and this arcade keeps neither it nor the text.</p>
+    <div class="row"><label class="sw"><input type="checkbox" id="o-kiko-light"> Let Arcade Browsers linked to this arcade ask Kiko through it (experimental)</label></div>
+    <div class="row" id="o-kiko-lightrow" hidden>At most <input type="number" id="o-kiko-lday" min="0" max="10000" step="1" style="width:5em"> answers a day for each @name, and
+      <input type="number" id="o-kiko-larc" min="0" max="10000" step="0.1" style="width:6em"> ARCADE a day for all of them</div>
+    <p class="opt">Off by default. The browser and the phone app have no models of their own: with this on, their users' questions are answered by the model chosen above, paid from your credit within these limits. Only browsers with a registered @name are answered. <span id="o-kiko-luse"></span></p>
+    <h3>What Kiko remembers</h3>
+    <div id="o-kiko-mem"></div>
+    <p class="msg" id="o-kiko-msg"></p>
     <h2 id="o-screen">Content screening</h2>
     <p class="warn"><b>Strangers' content.</b> This arcade shows what anyone puts on the chains it reads. Pictures and text there can be sexual, violent or illegal. If other people can reach this arcade's pages, you may be responsible for what it shows. Screening checks each picture and text with a model before it is shown: sensitive content is covered (click to show), illegal content is never served.</p>
     <div class="row"><select id="o-scr-mode" title="How pictures and text are checked">
@@ -792,6 +824,7 @@
 <script src="common.js"></script>
 <script src="app.js"></script>
 <script src="coinctl.js"></script>
+<script src="sendcheck.js"></script>
 <script src="inscribe.js"></script>
 <script src="multisig.js"></script>
 <script src="mweb.js"></script>
@@ -808,6 +841,13 @@
 <script src="options.js"></script>
 <script src="secretline.js"></script>
 <script src="terminal.js"></script>
+<script src="kiko-site.js"></script>
+<script src="kiko-live.js"></script>
+<script src="kiko-check.js"></script>
+<script src="kiko-memory.js"></script>
+<script src="kiko-voice.js"></script>
+<script src="kiko-window.js"></script>
+<script src="kiko.js"></script>
 <script src="rs.js"></script>
 </body>
 </html>

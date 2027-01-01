@@ -33,7 +33,7 @@ stopped", and its offer is withdrawn at once.
 | `svc.services` | Read | the helpers attached here, with their open requests and `streams` |
 | `svc.ask {to, service, body, timeout?, stream?}` | Local | ask a service at an arcade (this one too). Returns `{last, answers: [{ev, blob?}]}`. With `"stream": true` on the socket, one line per answer as it comes, then `{ok, result: {last}}`. |
 | `svc.open {to, service, body}` | Local | API socket only: open a stream (below); the connection becomes it |
-| `svc.pay {to, amount, memo}` | Wallet | ARCADE to an address, with a memo of up to 80 bytes |
+| `svc.pay {to, amount, memo, client_ref?}` | Tip | ARCADE to an address, with a memo of up to 80 bytes |
 | `svc.paid {txid, memo?}` | Read | whether it is in a block (`in_block`), what it `paid` this arcade's address, and whether `memo_found` |
 
 **Reaching an arcade:** an ask reaches it by its public name, a relay, or a UDP introduction, waiting up to 25 s.

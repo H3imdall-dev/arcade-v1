@@ -276,7 +276,7 @@ cmds! {
     "ord.send" Local "inscription, to, chain?, send?, with_dunes?, client_ref?" "On Dogecoin, refused when the inscription's coin also holds dunes (they would go to the recipient with it; the error names them) unless with_dunes: true; when nobody could check the coin for dunes the answer's caution says so. Send one inscription (id or number) from whichever of this wallet's addresses holds it (any address kind, any tag slot) on a chain kept here with its ord index, or borrowed (where it sits from the arcades keeping the ord index, which must agree; coins from a lender, checked against their blocks; sent through the lenders): its coin whole to `to` first, clean coins pay the fee. Only one alone at the start of its coin. send: true broadcasts, otherwise it is built and shown with its fee.";
     "token.send" Local "propertyid, units, to, chain?, send?, client_ref?" "Send arcade tokens (base units) from this wallet in one transaction, on Pepecoin testnet's ledger or the ARCADE chain's (chain: arc / arctest), installed or borrowed; without send: true, only what it would do.";
     "linsc.send" Local "inscription, to, chain?, send?" "Send one arcade inscription (a game item: an INSC inscription on the arcade ledger, by its txid or number) from this wallet to an address, on the home chain's ledger or the ARCADE chain's (chain: arc / arctest), installed or borrowed; without send: only built and shown with its fee.";
-    "token20.send" Local "chain, tick, amount, to, from?, send?" "Send PRC-20 / DRC-20 tokens from this wallet (a job: inscribe the transfer, then send it), on a chain installed or borrowed here. from: the wallet's address holding them (any of its addresses and kinds; default key 0's Legacy one): the note is inscribed to it, paid from key 0's Legacy coins.";
+    "token20.send" Local "chain, tick, amount, to, from?, send?" "Send PRC-20 / DRC-20 tokens from this wallet (a job: inscribe the transfer, then send it), on a chain installed or borrowed here. Refused on Litecoin before anything is paid: LTC-20 needs a Taproot transfer note, which this can't write. from: the wallet's address holding them (any of its addresses and kinds; default key 0's Legacy one): the note is inscribed to it, paid from key 0's Legacy coins.";
     "dunes.send" Local "dune, to, amount, recipients?, all?, chain?, send?, client_ref?" "Send dunes (Dogecoin; docs/DUNES.md) from this wallet's address: dune is its id (BLOCK:TX) or name; to and amount (decimal, in the dune's divisibility), or recipients: [{to, amount}] (as many as fit the 83-byte OP_RETURN Dogecoin nodes relay: 20 at most, about 10 when each amount is like 12.5 of a dune with 8 decimals, fewer for longer amounts; a list that doesn't fit is refused, saying how many do); all: true sends every unit of it to one address. Coins holding the dune that are frozen in coin control, carry or may carry an inscription, wait in the pool or aren't read by the index yet are left out (left_out: [{coin, amount, why}]). client_ref (with send): as for ledger.item_open. Output 0 the dunestone, output 1 back to this wallet (the pointer: the rest, and any other dune on the coins), one output of 0.001 DOGE per recipient, DOGE change last; checked by the index's own rules before signing (no cenotaph, nothing burned, each recipient exactly its amount). Needs the Dunes index here. send: true broadcasts, otherwise it is built and shown with its fee.";
     "dunes.sends" Read "chain?, dune?" "This wallet's dune sends (Dogecoin; docs/DUNES.md), newest first, each pending (in the pool), confirmed (with its height) or not seen (dropped or replaced); dune: only that dune's.";
     "dunes.name_check" Public "name, chain?" "Whether a dune of this name can be etched in the next block (Dogecoin): its spaced form, ok, and why not (too short for the height, with the shortest allowed; reserved; taken).";
@@ -338,7 +338,7 @@ cmds! {
     "ledger.tag_commit" Wallet "tag, client_ref?" "Commit ahead to claiming a released @tag on the ARCADE chain.";
     "ledger.tag_checkin" Wallet "client_ref?" "Keep this wallet's @tag on the ARCADE chain with a check-in (0.1 ARCADE into the pot).";
     "ledger.repo_push" Wallet "name, manifest, base?, force?, client_ref?" "Point @owner/name at a git manifest blob (owner or maintainer). From rules v4 the push names base (the manifest it was built on, \"\" for a new repo; default: the current one) and is refused if the repo moved on, unless force.";
-    "ledger.repo_maintainer" Wallet "name, tag, add?, client_ref?" "Add or remove a maintainer of your repository.";
+    "ledger.repo_maintainer" Wallet "name, tag, add?, client_ref?" "Add or remove a maintainer of your repository. Only its owner can: a maintainer can push, review and merge, but not name others.";
     "ledger.repo_fork" Wallet "from, name, client_ref?" "Fork @owner/name under your @tag.";
     "ledger.repo" Read "name" "A repository under an @tag: its manifest, maintainers and push history.";
     "ledger.repos" Read "owner?" "Repositories on the ARCADE chain.";
@@ -520,6 +520,7 @@ cmds! {
     "arc.unserved" Read "" "Listed segments that aren't the ones this arcade makes, each with why it is here: no holder hands out its leaves (nothing shows whether it is bad), it holds a block that isn't the source chain's, or its holder is too slow to show it in time. arc.reveal demands their leaves on the chain.";
     "arc.reveal" Admin "segment, first?, count?" "A reveal demand by hand: the holders of a listed segment must show these leaves on the ARCADE chain, or it goes. Answered, this arcade writes no blocks for an audit period.";
     "arc.serve_check" Admin "owner, chain, first? | hashes?, count?" "A serving check by hand, no verdict posted: does the arcade `owner` (64 hex) hand out these blocks of chain?";
+    "light.models" Admin "on?, model?, small?, per_day?, arc_day?, max_out?" "Let Arcade Browsers linked to this arcade ask a model through it (Kiko in the browser and on phones; off by default): the answers are bought by this arcade's models helper. model: which one (empty: a ready one on offer); small: true lets models smaller than about Qwen4 35B answer too (not recommended, off by default); per_day: answers a day for one @name; arc_day: ARCADE a day for all browsers together; max_out: the longest answer in tokens. Its settings and today's use.";
     "arc.keeper" Admin "on?" "This arcade's time keeper: on: true or false turns it on or off (it starts or stops within a block); its state.";
     "arc.parent" Admin "tag?, address?" "Pay this arcade's storage pay to a parent arcade (docs/EARN.md \"Paying a parent arcade\"): tag = the parent's @tag on the ARCADE chain, looked up once and its address kept (or address = an ARCADE address); tag \"\" pays this arcade's own wallet again. It takes effect at the next registration of new sealed copies (at most one an audit period). Without tag: where the pay goes now.";
     "arc.children" Read "" "The arcades on the ARCADE chain paying their storage pay to one of this arcade's accounts (they named it their parent with arc.parent): each one's node, @tag when known, bytes, pay built up and next turn.";
@@ -530,7 +531,7 @@ cmds! {
     "code.add" Local "record, sig, files" "A release made here (scripts/code-publish.py), with its files ({name: path} on this computer).";
     "code.export" Local "id, dir" "A release's held files written into dir (a folder on this computer) under their names.";
     "swap.list" Read "" "This arcade's own swaps (as maker or taker) and the step each is at (refunding: its refund is sent and its lock still watched; refunded: a block holds the refund).";
-    "swap.take" Local "node, order, give?, get?" "Take an order whole (node: the maker's arcade): the secret is made here and this wallet's leg locked; with the legs shown ({give, get}), only on exactly those terms.";
+    "swap.take" Local "node, order, give?, get?" "Take an order whole, never a part of it (node: the maker's arcade): the secret is made here and this wallet's leg locked; with the legs shown ({give, get}), only on exactly those terms.";
     "ledger.book" Public "network?, base?, quote?" "The market's open orders on the arcade ledger (docs/MARKET.md).";
     "market.holdings" Read "" "What this wallet can sell, on every chain it keeps, borrows or runs: each chain's coin, DRC-20 / PRC-20 where its tokens index is here, the ledger's tokens, and DigiDollars on an installed DigiByte chain (the Swap app's /r/market/holdings).";
     "ledger.trades" Public "network?, base?, quote?, before?" "The market's recent trades on the arcade ledger.";
@@ -548,6 +549,15 @@ cmds! {
     "browse.saves_pass" Local "site" "The Browser's pass for a site it is about to show (<chain>/<name>, or insc/<inscription id>): {on, pass}. /content and /site pages asked for with ?saves=<pass> carry that site's saves; pass is null while saving is off.";
     "browse.saves_put" Local "pass, saved, title?" "What a site shown in the Browser saved, handed on by its window: saved {key: value, or null to remove it}, kept on the shelf its pass opens. At most 1000 keys, 65,536 characters a value and 1,048,576 in all.";
     "browse.saves_delete" Local "site, key?" "Delete what a site saved on this computer: one key, or everything of that site.";
+    "kiko.memory" Local "account?" "What Kiko remembers for the account in use, kept sealed on this computer: {account, on, private, notes: [{id, text, at, always}], handoffs: [{id, text, at}], last: {at, turns: [{role, content}]} or null}. account: refused unless that one is in use.";
+    "kiko.memory_set" Local "on?, private?, account?" "Kiko's memory for the account in use: on (off by default; switched off, what is kept stays until it is deleted), and private: notes go to a model of this arcade only.";
+    "kiko.memory_save" Local "kind, text?, id?, always?, turns?, account?" "Keep something for Kiko: kind note (at most 300 characters; always: used in every answer), handoff (at most 1500: where a talk stopped) or last (turns: the talk itself, the last 8; none forgets it). id changes an entry. Wallet words and private keys are refused.";
+    "kiko.memory_delete" Local "id?, all?, account?" "Delete one entry of Kiko's memory (id, or last), or everything (all: true).";
+    "kiko.memory_export" Local "account?" "Kiko's notes and handoffs as a file only the same 12 words open: {name, file}.";
+    "kiko.memory_import" Local "file, account?" "Add the notes and handoffs of such a file: kiko.memory's answer with added and left_out.";
+    "kiko.speech" Local "" "The speech program that writes down what is said to Kiko: {set, url, model, has_key, near (on this computer or the home network)}.";
+    "kiko.speech_set" Admin "url?, model?, key?" "Name a speech program of yours by its OpenAI-style address, such as http://127.0.0.1:8080/v1 (it takes audio/transcriptions; an empty url: none). Outside this computer and the home network: https only.";
+    "kiko.hear" Local "audio, lang?" "What was said in a recording of at most a minute, as text: {text}. audio: a WAV file in base64; lang: its language, such as en. It goes to the speech program that is set and nowhere else, and nothing of it is kept.";
     "explorer.part_of" Public "id" "Which sites of the Browse directory an inscription is part of (named by a site's page or its pieces, two levels down): {id, sites: [{name, chain, chain_key}], sites_read, partial}. Built every ten minutes from the newest 200 sites.";
     "explorer.mx_check" Public "id" "A matrix collection checked (the site kit's docs/MATRIX.md): its items table (or manifest) id on any chain read here; answers trust green (sheet hash, pictures-only sheet, every item in range and distinct, supply) or yellow (a piece only from the mesh) or red, with the problems, title, supply, layers, license.";
     "explorer.browse_sites" Public "offset?, limit?, q?, chains_only?" "The Browse tab's directory (q: only names or titles containing it; chains_only: only the chains, at once): every name with a site, every chain, newest first, a page at a time: {names: [{name, chain, chain_key, page, number, height, title}], total, offset, limit, next, chains: [{key, net, name}]} (limit: 50, at most 200; next: the offset of the next page, null after the last).";
@@ -565,6 +575,7 @@ cmds! {
     "events.since" Read "cursor?, kinds?, limit?, wait?" "The arcade's event log, oldest first, after cursor (from events.since's next; none: from now, \"0\": from the oldest kept), of kinds (comma list or array) only; limit (default 100, at most 1,000); wait: seconds (at most 60) to wait for the first new event. {events: [{cursor, at, kind, text}], next, waited}." => "{events: [{cursor, at, kind, text}], next, waited, timed_out}";
     "chains.wait" Public "chain, height, timeout?" "Answered once chain's tip (as this arcade reads it: own copy or borrowed) reaches height, or after timeout seconds (default 60, at most 600): {chain, height, tip: {height, hash}, source, reached, timed_out}." => "{chain, height, tip: {height, hash}, source, reached, timed_out}";
     "rpc.openapi" Public "prefix?" "The OpenAPI 3.1 document of the web API (also GET /api/v1/openapi.json): every command, its typed parameters and result shape. prefix (the start of command names, e.g. tx. or ledger.item) keeps only those commands' paths; components stay whole." => "OpenAPI 3.1 document (object)";
+    "docs.search" Public "q, limit?" "Search the arcade's own documentation (docs/*.md of this version, kept in the program: works offline, asks nobody). Passages that share the most words with q, the best first (limit: 5 unless given, at most 10): [{doc, line, head, text, score}]." => "[{doc, line, head, text, score}]";
     "rpc.guide" Public "" "The short guide for AI agents and scripts (also GET /api/v1/agents.md), as Markdown text." => "string (Markdown)";
     // Apps (app cards)
     "apps.store" Public "sort?, q?, flagged?, category?, withdrawn?, chain?" "The App Store: app cards from every chain with the arcade ledger (popular or new; starred first), in categories (counts in \"categories\"; category = one of them). Apps their publishers withdrew are left out; withdrawn: true lists only those. chain: \"\" every chain, \"multi\" the apps whose cards say multichain (from any chain), or a chain key (the apps inscribed on it); left out: every chain (the App Store window starts on the operator's default, apps.chain_default, which the answer names, and asks for it); a chain this arcade doesn't know is an error. The answer says the chain used, chain_default, chain_counts [{key, name, count}] and multichain_count.";
@@ -683,6 +694,11 @@ pub fn find(name: &str) -> Option<&'static Cmd> {
 
 /// Every parameter name a command takes: (name, JSON type, what it is). A type "a|b" takes either.
 pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
+    ("turns", "array", "A talk's turns: [{role: user or assistant, content}]."),
+    ("private", "boolean", "Notes go only to a model of this arcade (true), or to whichever answers (false)."),
+    ("small", "boolean", "Models smaller than about Qwen4 35B may answer too (not recommended: they are wrong more often)."),
+    ("always", "boolean", "Use this note in every answer (true), or only when it fits (false)."),
+    ("account", "string", "An account's id (account.list); \"\" is this arcade's own wallet."),
     ("accept", "integer", "The version of the notice the operator read and accepted (from the status command)."),
     ("activity", "boolean", "Also list the record's activity."),
     ("add", "boolean", "true adds, false removes."),
@@ -998,6 +1014,8 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("units", "integer|string", "Token base units."),
     ("until", "string", "The state to wait for."),
     ("uri", "string", "A digiid:// URI."),
+    ("audio", "string", "A sound recording (a WAV file) in base64."),
+    ("lang", "string", "A language by its short code, such as en or en-US."),
     ("url", "string", "A URL."),
     ("model", "string", "A model's name, as its server lists it."),
     ("pin", "string", "One offer to use only: \"model@<arcade id>\"; \"\" for none."),
@@ -1006,7 +1024,9 @@ pub const PARAM_TYPES: &[(&str, &str, &str)] = &[
     ("light", "boolean", "Pay browser users (light clients) their first 1 ARCADE: on or off."),
     ("light_cap", "integer", "Browser users paid their first ARCADE in a day, 1 to 100."),
     ("every", "integer", "Seconds one user waits between faucet claims (faucet.op_set: 60 to 2592000; 3600 unless set)."),
-    ("per_day", "integer", "Faucet claims one user may make in a UTC day (faucet.op_set: 0 to 1000; 0, only every limits them)."),
+    ("arc_day", "number", "ARCADE a day for all browsers' answers together (light.models: 0, only free ones)."),
+    ("max_out", "integer", "The longest answer, in tokens (light.models: 50 to 8000)."),
+    ("per_day", "integer", "Faucet claims one user may make in a UTC day (faucet.op_set: 0 to 1000; 0, only every limits them; light.models: answers a day for one @name)."),
     ("keep", "integer|string", "Satoshis the wallet keeps for itself on a chain: no faucet claim is paid below it."),
     ("descriptor", "string", "An output descriptor with its checksum (sh/wsh/sh(wsh(sortedmulti(...))))."),
     ("lenders", "boolean", "Also ask a lender of a borrowed chain (slower)."),
@@ -1239,12 +1259,12 @@ pub const AREAS: &[(&str, &[&str])] = &[
     ("Earn & mining", &["mine", "stake", "stamps", "cpu", "prize", "referee", "arc.earn", "arc.seal", "arc.reveal", "arc.keeper", "arc.keep"]),
     ("ARCADE chain", &["arc", "ledger", "proposal", "code"]),
     ("Web3: sites, names, feeds", &["arcade", "browse", "dogefeed"]),
-    ("Apps & services", &["apps", "svc", "folder", "ring", "realtime"]),
+    ("Apps & services", &["apps", "svc", "light", "folder", "ring", "realtime"]),
     ("People & messages", &["a", "msg", "group", "contacts", "mute", "follow", "follows", "feed", "profile", "tag"]),
     ("Accounts & sign-in", &["account", "id", "vault"]),
     ("Explorer", &["explorer"]),
     ("Mesh & network", &["mesh", "peers", "events", "mempool", "status", "sysinfo"]),
-    ("Options & API", &["update", "ui", "apikey", "rpc", "screening"]),
+    ("Options & API", &["update", "ui", "apikey", "rpc", "docs", "screening", "kiko"]),
 ];
 
 /// The area a command is filed under in `help` ([`AREAS`]).
@@ -1461,7 +1481,7 @@ mod tests {
         for c in ["arcade.mint", "arcade.launch", "proposal.send"] {
             assert_eq!(find(c).unwrap().perm, Perm::Local, "{c}");
         }
-        for c in ["explorer.browse_used", "explorer.browse_live", "browse.saves", "browse.saves_set", "browse.saves_pass", "browse.saves_put", "browse.saves_delete"] {
+        for c in ["explorer.browse_used", "explorer.browse_live", "browse.saves", "browse.saves_set", "browse.saves_pass", "browse.saves_put", "browse.saves_delete", "kiko.memory", "kiko.memory_set", "kiko.memory_save", "kiko.memory_delete", "kiko.memory_export", "kiko.memory_import", "kiko.speech", "kiko.hear"] {
             assert_eq!(find(c).unwrap().perm, Perm::Local, "{c}");
         }
     }

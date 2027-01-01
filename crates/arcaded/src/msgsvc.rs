@@ -1163,6 +1163,8 @@ pub fn send(node: &Node, to: &str, text: &str, file: Option<arcade_msg::content:
     let ours = if rk == k.public_bytes() { vec![] } else { env::private_within(&k.secret, &k.public, &to_me, room) };
     // What leaves the wallet: the fees, and what the records' own outputs lock (none for OP_RETURN records).
     let mut cost = locked(node, &theirs) + locked(node, &ours);
+    // Whose coins the fee is in (the Terminal then writes it in coins).
+    let on = active_write_chain(node).key;
     let (mut txids, mut fee) = send_payloads(node, &theirs)?;
     let (own, f2) = send_payloads(node, &ours)?;
     fee += f2;
@@ -1178,7 +1180,7 @@ pub fn send(node: &Node, to: &str, text: &str, file: Option<arcade_msg::content:
     keep(node, &row, body.file.as_ref().map(|f| f.bytes.as_slice()))?;
     txids.extend(own);
     let _ = node.app.event("messages", &format!("message sent to {} ({} transaction{}, fee {})", who["tag"].as_str().map(|t| format!("@{t}")).unwrap_or_else(|| who["address"].as_str().unwrap_or("").to_string()), txids.len(), if txids.len() == 1 { "" } else { "s" }, fee));
-    Ok(json!({"id": id, "txids": txids, "fee": fee, "cost": cost, "to": who}))
+    Ok(json!({"id": id, "txids": txids, "chain": on, "fee": fee, "cost": cost, "to": who}))
 }
 
 fn crypto_box_public(b: &[u8; 32]) -> crypto_box::PublicKey {
