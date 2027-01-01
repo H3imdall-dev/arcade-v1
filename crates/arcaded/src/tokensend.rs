@@ -129,11 +129,20 @@ fn t20(node: &Node, chain: &str, tick: &str, amount: &str, to: &str, key: Option
     let base = n.units(dec).filter(|u| *u > 0).ok_or_else(|| format!("{tick} has {dec} decimals: that amount doesn't fit"))?;
     let (sk, pk) = key_or_wallet(node, p, key)?;
     // On a Taproot chain the tokens are as likely on any of the wallet's address kinds: without `from`, the first of its
-    // addresses holding enough.
+    // addresses holding enough, or else the one holding the most (so the refusal below names a real balance).
     let found = (from.is_none_or(|f| f.trim().is_empty()) && key.is_none() && arcade_ledger::ord::dialect(p) == arcade_ledger::ord::Dialect::Ord).then(|| {
-        crate::coinsend::own_scripts(node, p).ok()?.into_iter().map(|(a, _)| a).find(|a| {
-            crate::explorer::handle(node, "explorer.address", &json!({"chain": p.key, "address": a})).is_ok_and(|held| held_of(&held, tick).is_some_and(|(o, tr)| o.saturating_sub(tr) >= base))
-        })
+        let mut most: Option<(String, u128)> = None;
+        for (a, _) in crate::coinsend::own_scripts(node, p).ok()? {
+            let free = crate::explorer::handle(node, "explorer.address", &json!({"chain": p.key, "address": a})).ok()
+                .and_then(|held| held_of(&held, tick)).map_or(0, |(o, tr)| o.saturating_sub(tr));
+            if free >= base {
+                return Some(a);
+            }
+            if free > most.as_ref().map_or(0, |m| m.1) {
+                most = Some((a, free));
+            }
+        }
+        most.map(|m| m.0)
     }).flatten();
     let from = found.as_deref().or(from);
     let (addr, from_script) = match from.map(str::trim).filter(|f| !f.is_empty() && key.is_none()) {
@@ -151,7 +160,7 @@ fn t20(node: &Node, chain: &str, tick: &str, amount: &str, to: &str, key: Option
         .filter_map(|j| j["base"].as_str().and_then(|b| b.parse::<u128>().ok())).sum();
     let free = overall.saturating_sub(transferable).saturating_sub(waiting);
     if base > free {
-        return Err(format!("this wallet has {} {tick} free to send (its address {addr})", plain(free, dec)));
+        return Err(format!("this wallet's address {addr} has {} {tick} free to send: one send goes from one address", plain(free, dec)));
     }
     crate::coinsend::pay_script(p, to.trim())?;
     Ok(T20 { p, proto, sk, pk, tick: info["tick"].as_str().unwrap_or(tick).to_string(), amount, dec, from: addr, from_script })
@@ -293,7 +302,7 @@ fn tap_send(node: &Node, t: &T20, to: &str, go: bool) -> Result<Value, String> {
         ));
     }
     let mut v = json!({"chain": p.key, "tick": t.tick, "amount": t.amount, "to": to, "from": t.from, "note": body, "cost": noting + last,
-                       "steps": "a transfer note inscribed to your address, then its coin sent with the tokens once a block holds it"});
+                       "steps": "a transfer note inscribed to your address, then its coin sent with the tokens once a block holds it. Fees may be paid from any of this wallet's address types"});
     if !go {
         return Ok(v);
     }
