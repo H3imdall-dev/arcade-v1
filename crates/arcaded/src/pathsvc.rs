@@ -680,7 +680,7 @@ impl Toks {
 
 fn tokens_at(node: &Node, p: &'static ChainParams, address: &str, ask_mesh: bool) -> Toks {
     let c = p.chain_no;
-    let mut ticks: Vec<Value> = arcade_ledger::tokens::balances(&node.chain, c, address)
+    let mut ticks: Vec<Value> = arcade_ledger::tokens::balances(&node.chain, c, &arcade_ledger::tokens::owner_of(p, address))
         .into_iter()
         .filter(|(_, o, _)| nonzero(o))
         .map(|(t, o, tr)| json!({"tick": t, "overall": o, "transferable": tr}))

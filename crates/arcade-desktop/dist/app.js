@@ -894,8 +894,8 @@ async function refreshWallet() {
 
 // PRC-20 / DRC-20 sends under way (tokensend.rs): each one's note, then its send.
 async function drawTokenSends(ch) {
-  const jobs = (await api("token20.sends").catch(() => [])).filter((j) => j.chain === ch.key && (j.step !== "done" || Date.now() / 1000 - j.at < 3600));
-  const says = { noted: "transfer note inscribed; sending once a block holds it", sent: "sent; waiting for a block", done: "done" };
+  const jobs = (await api("token20.sends").catch(() => [])).filter((j) => j.chain === ch.key && (!["done", "stopped"].includes(j.step) || Date.now() / 1000 - j.at < 3600));
+  const says = { noted: "transfer note inscribed; sending once a block holds it", sent: "sent; waiting for a block", done: "done", stopped: "stopped" };
   // Dune sends (dunes.sends, docs/DUNES.md): pending, and confirmed in the last hour.
   const dsends = ch.key === "doge" ? (await api("dunes.sends", { chain: ch.key }).catch(() => [])).filter((s) => s.state !== "confirmed" || Date.now() / 1000 - s.at < 3600) : [];
   $("w-tsends").replaceChildren(...jobs.map((j) => h("div", { class: "wl-row" }, h("span", { class: "ic" }, (j.tick || "?")[0].toUpperCase()),
@@ -965,7 +965,7 @@ function drawCard(ch) {
   $("w-btn-send").disabled = !w.own && !w.spendable;
   // The Send panel's assets: the chain's coin, DigiDollar on DigiByte, and the wallet's tokens: arcade tokens on the
   // home chain or the ARCADE chain (any of this arcade's addresses holding them), PRC-20 / DRC-20 / DGB-20 / WJK-20 /
-  // SHC-20 from its address 0. (LTC-20 needs a Taproot transfer inscription, not written here yet: not offered.)
+  // SHC-20 / LTC-20 from the address shown.
   const assets = [[ch.key, tk]].concat(ddOn ? [["dd", "DigiDollar ($)"]] : []);
   const v = W.viewKey === `${ch.key}|${w.address}` ? W.view : null;
   if (v && w.own) {
@@ -1083,8 +1083,8 @@ async function pickDune(d) {
 
 /** An inscription's Send: the Send panel with it picked; the amount is the inscription itself. */
 // The token kind each chain's inscription tokens are, as the tokens index reads them (arcade-ledger tokens.rs
-// protocol()); Litecoin's LTC-20 is left out until a Taproot transfer note can be written here.
-const T20_NAMES = { pep: "PRC-20", peptest: "PRC-20", pepregtest: "PRC-20", doge: "DRC-20", dgb: "DGB-20", wjk: "WJK-20", shic: "SHC-20" };
+// protocol()).
+const T20_NAMES = { pep: "PRC-20", peptest: "PRC-20", pepregtest: "PRC-20", doge: "DRC-20", dgb: "DGB-20", wjk: "WJK-20", shic: "SHC-20", ltc: "LTC-20", ltctest: "LTC-20" };
 
 // The chains whose arcade ledger (arcade tokens and inscriptions) the wallet sends on: the home chain and ARCADE.
 function ledgerChain(key) {

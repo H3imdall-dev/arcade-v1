@@ -1513,7 +1513,7 @@ fn dispatch_cmd(node: &Node, req: &Value) -> Result<Value, String> {
                 _ => {
                     need("tokens")?;
                     let a = s("owner").ok_or("give an address")?;
-                    Ok(json!(tokens::balances(&node.chain, cc, &a).into_iter().map(|(t, o, tr)| json!({"tick": t, "overall": o, "transferable": tr})).collect::<Vec<_>>()))
+                    Ok(json!(tokens::balances(&node.chain, cc, &tokens::owner_of(cp, &a)).into_iter().map(|(t, o, tr)| json!({"tick": t, "overall": o, "transferable": tr})).collect::<Vec<_>>()))
                 }
             };
             let local = run();

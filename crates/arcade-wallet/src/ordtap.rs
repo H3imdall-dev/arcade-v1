@@ -252,7 +252,17 @@ pub fn inscribe(
     let per_kb = per_kb.max(MIN_PER_KB);
     let (fee, weight) = reveal_fee(p, f, body, to.len(), per_kb)?;
     let l = lock(key, f, body)?;
-    let commit = crate::tx::build_send_keys(p, &l.output, postage + fee, keys, coins, change, per_kb, dust, time)?;
+    // The lock is a Taproot output too, and the network relays none under its dust limit: a few bytes to a SegWit
+    // address at the lowest rate made one of 3,140 litoshis where Litecoin asks 3,300. The rest goes to the reveal's fee.
+    let mut fee = fee.max(dust_on(p, &l.output).saturating_sub(postage));
+    let build = |fee: u64, dust: u64| crate::tx::build_send_keys(p, &l.output, postage + fee, keys, coins, change, per_kb, dust, time);
+    let mut commit = build(fee, dust)?;
+    // Change the network wouldn't relay goes to the fee, as `dust` has it where that is the chain's own limit.
+    let least = dust_on(p, change);
+    if commit.outputs.iter().any(|o| o.script_pubkey == change && o.value < least) {
+        fee = fee.max(least.saturating_sub(postage));
+        commit = build(fee, dust.max(least))?;
+    }
     let vout = commit.outputs.iter().position(|o| o.script_pubkey == l.output).ok_or("the commit doesn't pay the lock")? as u32;
     let (raw, w) = reveal(p, key, &l, OutPoint { txid: commit.txid, vout }, postage + fee, to, postage)?;
     debug_assert_eq!(w, weight);

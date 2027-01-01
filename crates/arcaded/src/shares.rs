@@ -321,6 +321,8 @@ pub fn ask_covering(node: &Node, p: &ChainParams, kind: &str, most: usize, q: Va
 pub fn foreign_balances(node: &Node, p: &ChainParams, owner: &str, most: usize) -> Vec<(String, String, String, String)> {
     let Some(mine) = own_groups(node, p, "tok") else { return Vec::new() };
     let mut out: Vec<(String, String, String, String)> = Vec::new();
+    // Asked by the rows' own name of the owner, so an arcade that doesn't turn an address into it answers too.
+    let owner = arcade_ledger::tokens::owner_of(p, owner);
     for (r, id) in ask_covering(node, p, "tok", most, json!({"net": p.net, "what": "bal", "arg": owner})) {
         for t in r["tokens"].as_array().into_iter().flatten() {
             let tick = t["tick"].as_str().unwrap_or("");
@@ -872,7 +874,7 @@ pub fn answer(node: &Node, link: &mut Link, h: &Value) -> Result<(), LinkError> 
             // An owner's token balances, from the tick groups held here (an asker on Shared storage takes the
             // groups it lacks).
             "bal" => Ok(json!({
-                "tokens": arcade_ledger::tokens::balances(&node.chain, p.chain_no, arg).into_iter().map(|(t, o, tr)| json!({"tick": t, "overall": o, "transferable": tr})).collect::<Vec<_>>(),
+                "tokens": arcade_ledger::tokens::balances(&node.chain, p.chain_no, &arcade_ledger::tokens::owner_of(p, arg)).into_iter().map(|(t, o, tr)| json!({"tick": t, "overall": o, "transferable": tr})).collect::<Vec<_>>(),
                 "groups": own_groups(node, p, "tok").map(|g| json!(g)).unwrap_or(json!("all")),
             })),
             // Another arcade's Explorer question (V1.0 mesh explorer): answered only from what

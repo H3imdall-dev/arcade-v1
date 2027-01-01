@@ -1593,7 +1593,14 @@ fn handle_here(node: &Node, cmd: &str, req: &Value, img_links: bool) -> R {
             v["total"] = json!(count);
             v["offset"] = json!(off);
             v["n"] = json!(size);
-            v["top"] = json!(hs.iter().map(|(o, a, tr)| json!({"address": a, "tag": tag_of(&x, a), "overall": o.to_string(), "transferable": tr})).collect::<Vec<_>>());
+            // (A SegWit or Taproot holder by its address, not the script the rows name it by: what the page links to.)
+            v["top"] = json!(hs.iter().map(|(o, a, tr)| {
+                let a = tokens::owner_shown(x.p, a);
+                json!({"address": a, "tag": tag_of(&x, &a), "overall": o.to_string(), "transferable": tr})
+            }).collect::<Vec<_>>());
+            if let Some(d) = v["deployer"].as_str().map(|d| tokens::owner_shown(x.p, d)) {
+                v["deployer"] = json!(d);
+            }
             Ok(v)
         }
         // Dunes (docs/DUNES.md): the list newest first (or one by id / name with `q`), one dune, its
@@ -2935,7 +2942,7 @@ fn addr(x: &Ctx, a: &str, req: &Value) -> R {
         v["ord_start"] = json!(ord::ord_start(x.p));
     }
     if x.has("tokens") {
-        let mut toks: Vec<Value> = tokens::balances(&x.node.chain, c, a).into_iter().map(|(t, o, tr)| {
+        let mut toks: Vec<Value> = tokens::balances(&x.node.chain, c, &tokens::owner_of(x.p, a)).into_iter().map(|(t, o, tr)| {
             let dec = tokens::tick(&x.node.chain, c, &t).and_then(|i| i["dec"].as_u64()).unwrap_or(18);
             json!({"tick": t, "overall": o, "transferable": tr, "dec": dec})
         }).collect();

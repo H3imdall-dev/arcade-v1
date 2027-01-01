@@ -598,6 +598,13 @@ fn wallet_coins(node: &Node, p: &'static ChainParams) -> Result<(Vec<arcade_wall
     Ok((o.keys, o.change.1, crate::ordsafe::keep_free(node, p, coins)))
 }
 
+/// What an inscription here can be paid from on `p`: the free coins' sum and where their change goes (one tag slot's).
+/// For a caller that must know before it starts that a later step can be paid too (crate::tokensend).
+pub(crate) fn purse(node: &Node, p: &'static ChainParams) -> Result<(u64, Vec<u8>), String> {
+    let (_, change, free) = wallet_coins(node, p)?;
+    Ok((free.iter().map(|c| c.value).sum(), change))
+}
+
 /// The change of this arcade's inscription commits on `p` that are waiting for a block (in the pool, nothing spending
 /// them), oldest first: a run's next file pays from the last one, so the files go out as one row (the row's limit,
 /// crate::chainlimit, holds the rest for the next block). Never a coin another commit of ours spends, one frozen by hand

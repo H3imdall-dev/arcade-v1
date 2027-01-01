@@ -10,6 +10,10 @@
 //! that address (paid from key 0's Legacy coins, as an inscription is written), and its coin is sent with that
 //! address's key. A chain kept here with its tokens index. Each send is a job kept in the arcade's store and stepped by a
 //! thread (a restart picks it up again); `token20.sends` lists them.
+//!
+//! LTC-20 (Litecoin; any chain of ord's Taproot kind with a token protocol): the same two steps, the note written as a
+//! Taproot inscription by crate::doginals (its journal, retries and Stop), paid from the wallet's free coins of any
+//! address kind. Its index reads no other kind of note.
 
 use crate::node::Node;
 use crate::swaps::{build, build_keys, coins, depth, p2pkh_of, script_coins, send, send_raw, soft_dust, wallet_key, CTYPE, POSTAGE, SOFT_DUST, STEP_FEE};
@@ -100,6 +104,13 @@ fn key_or_wallet(node: &Node, p: &ChainParams, key: Option<&str>) -> Result<(arc
     }
 }
 
+/// (overall, transferable) of `tick` in an explorer.address answer.
+fn held_of(held: &Value, tick: &str) -> Option<(u128, u128)> {
+    let t = held["tokens"].as_array()?.iter().find(|t| t["tick"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(tick)))?;
+    let n = |k: &str| t[k].as_str().and_then(|x| x.parse::<u128>().ok()).unwrap_or(0);
+    Some((n("overall"), n("transferable")))
+}
+
 fn t20(node: &Node, chain: &str, tick: &str, amount: &str, to: &str, key: Option<&str>, from: Option<&str>) -> Result<T20, String> {
     let p = crate::chains::find(chain).ok_or_else(|| format!("unknown chain {chain}"))?;
     let proto = arcade_ledger::tokens::protocol(p).ok_or_else(|| format!("no PRC-20 / DRC-20 on {}", p.name))?.0;
@@ -117,6 +128,14 @@ fn t20(node: &Node, chain: &str, tick: &str, amount: &str, to: &str, key: Option
     let n = arcade_ledger::tokens::num(&amount).ok_or("an amount is a number, for example 100 or 2.5")?;
     let base = n.units(dec).filter(|u| *u > 0).ok_or_else(|| format!("{tick} has {dec} decimals: that amount doesn't fit"))?;
     let (sk, pk) = key_or_wallet(node, p, key)?;
+    // On a Taproot chain the tokens are as likely on any of the wallet's address kinds: without `from`, the first of its
+    // addresses holding enough.
+    let found = (from.is_none_or(|f| f.trim().is_empty()) && key.is_none() && arcade_ledger::ord::dialect(p) == arcade_ledger::ord::Dialect::Ord).then(|| {
+        crate::coinsend::own_scripts(node, p).ok()?.into_iter().map(|(a, _)| a).find(|a| {
+            crate::explorer::handle(node, "explorer.address", &json!({"chain": p.key, "address": a})).is_ok_and(|held| held_of(&held, tick).is_some_and(|(o, tr)| o.saturating_sub(tr) >= base))
+        })
+    }).flatten();
+    let from = found.as_deref().or(from);
     let (addr, from_script) = match from.map(str::trim).filter(|f| !f.is_empty() && key.is_none()) {
         Some(f) => {
             let sc = crate::coinsend::own_scripts(node, p)?.into_iter().find(|(a, _)| a == f).map(|(_, s)| s)
@@ -126,10 +145,7 @@ fn t20(node: &Node, chain: &str, tick: &str, amount: &str, to: &str, key: Option
         None => (arcade_ledger::address::base58check(p.p2pkh_version, &arcade_ledger::address::hash160(&pk.serialize())), p2pkh_of(&pk)),
     };
     let held = crate::explorer::handle(node, "explorer.address", &json!({"chain": p.key, "address": addr})).map_err(|e| format!("this wallet's tokens can't be read right now: {e}"))?;
-    let (overall, transferable) = held["tokens"].as_array().into_iter().flatten()
-        .find(|t| t["tick"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(tick)))
-        .map(|t| (t["overall"].as_str().and_then(|x| x.parse::<u128>().ok()).unwrap_or(0), t["transferable"].as_str().and_then(|x| x.parse::<u128>().ok()).unwrap_or(0)))
-        .unwrap_or((0, 0));
+    let (overall, transferable) = held_of(&held, tick).unwrap_or((0, 0));
     // Notes already waiting in jobs here count as taken too (their reveal may not be indexed yet).
     let waiting: u128 = all(node).iter().filter(|j| j["chain"] == p.key && job_from(j).map_or(from_script == p2pkh_of(&pk), |f| f == addr) && j["tick"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(tick)) && j["step"] == "noted")
         .filter_map(|j| j["base"].as_str().and_then(|b| b.parse::<u128>().ok())).sum();
@@ -174,14 +190,16 @@ pub fn t20_send_with(node: &Node, chain: &str, tick: &str, amount: &str, to: &st
 
 #[allow(clippy::too_many_arguments)]
 fn t20_send_from(node: &Node, chain: &str, tick: &str, amount: &str, to: &str, go: bool, key: Option<&str>, from: Option<&str>) -> Result<Value, String> {
-    // LTC-20 (Litecoin, like BRC-20) reads transfer notes from Taproot witness inscriptions only, and ordwrite makes
-    // the scriptSig kind: the note would be paid for and never read, the send never made (2026-12-04).
-    if let Some(p) = crate::chains::find(chain) {
-        if arcade_ledger::ord::dialect(p) == arcade_ledger::ord::Dialect::Ord {
-            return Err(format!("{} tokens are sent with a Taproot inscription, which this arcade can't write yet: nothing was sent", p.name));
-        }
+    // LTC-20 (Litecoin, like BRC-20) reads transfer notes from Taproot witness inscriptions only: ordwrite's scriptSig
+    // kind would be paid for and never read (2026-12-04), so those chains' notes are written by crate::doginals.
+    let witness = crate::chains::find(chain).is_some_and(|p| arcade_ledger::ord::dialect(p) == arcade_ledger::ord::Dialect::Ord);
+    if witness && key.is_some() {
+        return Err("a swap's own key can't write a Taproot transfer note here: nothing was sent".into());
     }
     let t = t20(node, chain, tick, amount, to, key, from)?;
+    if witness {
+        return tap_send(node, &t, to.trim(), go);
+    }
     let p = t.p;
     let body = note(&t);
     let (per_kb, dust) = (crate::claims::FEE_PER_KB, crate::claims::DUST);
@@ -235,6 +253,66 @@ fn t20_send_from(node: &Node, chain: &str, tick: &str, amount: &str, to: &str, g
     Ok(v)
 }
 
+/// What the note's coin is worth when it reaches the recipient: the note's own value, raised to the least the chain
+/// relays to that address. (A note on a Taproot address holds 3,300 litoshis; a Legacy recipient's output takes 5,460,
+/// and the send would be refused as dust after the note was paid for.)
+fn delivered(p: &ChainParams, note: u64, to: &[u8]) -> u64 {
+    note.max(arcade_wallet::ordtap::dust_on(p, to))
+}
+
+/// The last step's fee at most: the note's coin, two fee coins, the recipient and the change.
+fn last_fee(node: &Node, p: &ChainParams) -> u64 {
+    arcade_wallet::tx::fee_for_size(p, 10 + 3 * 148 + 2 * 43, crate::swaps::fee_kb(node, p).0).max(crate::swaps::fee_floor(p))
+}
+
+/// A send where the index reads Taproot notes (LTC-20): priced, or the note inscribed to the address holding the tokens.
+/// Both steps' money is checked before the first goes out.
+fn tap_send(node: &Node, t: &T20, to: &str, go: bool) -> Result<Value, String> {
+    let p = t.p;
+    let body = note(t);
+    let to_script = crate::coinsend::pay_script(p, to)?;
+    let note_value = arcade_wallet::ordtap::postage_on(p, &t.from_script);
+    let q = crate::doginals::estimate(node, p.key, CTYPE, body.as_bytes(), &Default::default())?;
+    let noting = q["fee"].as_u64().unwrap_or(0) + note_value;
+    let last = last_fee(node, p) + (delivered(p, note_value, &to_script) - note_value);
+    let (_, pk0) = wallet_key(node, p)?;
+    let legacy0 = p2pkh_of(&pk0);
+    let (_, own) = crate::coinsend::holder(node, p, &t.from_script, |s| Ok(script_coins(node, p, s, &legacy0)))?.ok_or("the address holding the tokens is not this wallet's")?;
+    let free: u64 = crate::ordsafe::keep_free(node, p, own.coins).iter().map(|u| u.value).sum();
+    let (purse, change) = crate::doginals::purse(node, p)?;
+    // The note and the send may be paid from one tag slot's coins, or from two.
+    let need = if own.kinds.iter().any(|(s, _)| *s == change) { noting + last } else { last };
+    let amt = |v: u64| format!("{} {}", arcade_ledger::amount::trimmed8(v), crate::explorer::unit(p));
+    if purse < noting {
+        return Err(format!("the transfer note costs about {} and this wallet has {} free to spend. Nothing was sent", amt(noting), amt(purse)));
+    }
+    if free < need {
+        return Err(format!(
+            "{} holds the tokens but only {} it can spend, and about {} is paid from that wallet's coins: send it some {} first. Nothing was sent",
+            t.from, amt(free), amt(need), crate::explorer::unit(p)
+        ));
+    }
+    let mut v = json!({"chain": p.key, "tick": t.tick, "amount": t.amount, "to": to, "from": t.from, "note": body, "cost": noting + last,
+                       "steps": "a transfer note inscribed to your address, then its coin sent with the tokens once a block holds it"});
+    if !go {
+        return Ok(v);
+    }
+    let id = arcade_mesh::random::hex(8);
+    // The nonce: two sends of one amount are two notes, not one asked for twice.
+    let x = crate::doginals::Extra { nonce: Some(format!("t20-{id}")), ..Default::default() };
+    let r = crate::doginals::inscribe(node, p.key, CTYPE, body.as_bytes(), Some(&t.from), None, &x)?;
+    let insc = r["id"].as_str().ok_or("the note has no id")?.to_string();
+    let reveal = insc.trim_end_matches("i0").to_string();
+    let base = arcade_ledger::tokens::num(&t.amount).and_then(|n| n.units(t.dec)).unwrap_or(0);
+    put(node, &json!({"id": id, "chain": p.key, "tick": t.tick, "amount": t.amount, "base": base.to_string(), "to": to, "from": t.from,
+                      "note_tx": reveal, "commit_tx": r["txids"][0], "insc": insc, "value": r["postage"], "step": "noted", "at": arcade_app::now(), "last": ""}));
+    let _ = node.app.event("wallet", &format!("sending {} {} on {}: transfer note inscribed ({reveal})", t.amount, t.tick, p.name));
+    v["id"] = json!(id);
+    v["note_tx"] = json!(reveal);
+    v["sent"] = json!(true);
+    Ok(v)
+}
+
 pub fn t20_sends(node: &Node) -> Value {
     json!(all(node).into_iter().map(|mut j| {
         if let Some(m) = j.as_object_mut() {
@@ -250,6 +328,17 @@ fn step(node: &Node, j: &mut Value) -> Result<(), String> {
     let p = crate::chains::find(j["chain"].as_str().unwrap_or("")).ok_or("unknown chain")?;
     match j["step"].as_str().unwrap_or("") {
         "noted" => {
+            // A Taproot note stopped in the Inscribe tab before it went out: the send ends with it, the tokens untouched.
+            if let Some(i) = j["insc"].as_str().and_then(|i| crate::doginals::status(node, Some(i)).ok()) {
+                if i["state"] == "stopped" {
+                    j["step"] = json!("stopped");
+                    j["last"] = json!("the transfer note was stopped, so no tokens were sent");
+                    return Ok(());
+                }
+                if i["state"] == "refused" {
+                    return Err(i["note"].as_str().unwrap_or("the transfer note was refused").to_string());
+                }
+            }
             let note = Hash256::from_hex(j["note_tx"].as_str().unwrap_or("")).map_err(|_| "bad note txid")?;
             let d = depth(node, p, &note);
             if d < 1 {
@@ -265,6 +354,12 @@ fn step(node: &Node, j: &mut Value) -> Result<(), String> {
                 let read = node.chain.indexed_to(p.chain_no, crate::chains::indexer_name("tokens")).ok().flatten().unwrap_or(0);
                 if read < tip + 1 - d {
                     return Ok(());
+                }
+                // A Taproot note the index read and didn't count (the tokens left in the meantime, say) moves nothing.
+                if let Some(iid) = j["insc"].as_str().and_then(arcade_ledger::ord::parse_iid) {
+                    if arcade_ledger::tokens::note(&node.chain, p.chain_no, &iid).is_none() {
+                        return Err("the token index doesn't count this transfer note, so its coin is not sent: check the balance at the address it is on".into());
+                    }
                 }
             } else {
                 if d < 2 {
@@ -283,6 +378,9 @@ fn step(node: &Node, j: &mut Value) -> Result<(), String> {
             }
             let to = arcade_ledger::address::script_for_address(p, j["to"].as_str().unwrap_or("")).ok_or("bad address")?;
             let note_op = OutPoint { txid: note, vout: 0 };
+            // A Taproot note's coin is worth what its reveal paid; a scriptSig one's always POSTAGE.
+            let value = j["value"].as_u64().unwrap_or(POSTAGE);
+            let out = if j["insc"].is_string() { delivered(p, value, &to) } else { value };
             let tx = match job_from(j) {
                 // The note sits on the address holding the tokens: that address's key signs it, coins of its tag
                 // slot (any kind) pay the fee, change back to its kind.
@@ -293,8 +391,8 @@ fn step(node: &Node, j: &mut Value) -> Result<(), String> {
                     let legacy0 = p2pkh_of(&pk0);
                     let (_, own) = crate::coinsend::holder(node, p, &sc, |s| Ok(script_coins(node, p, s, &legacy0)))?.ok_or("the note's address is not this wallet's")?;
                     let fee_coins: Vec<Utxo> = crate::ordsafe::keep_free(node, p, own.coins).into_iter().filter(|u| u.outpoint != note_op).collect();
-                    let first = vec![Utxo { outpoint: note_op, value: POSTAGE, script: sc }];
-                    build_keys(node, p, &own.keys, first, fee_coins, vec![TxOutSpec { value: POSTAGE, script: to }], &own.change.1)?
+                    let first = vec![Utxo { outpoint: note_op, value, script: sc }];
+                    build_keys(node, p, &own.keys, first, fee_coins, vec![TxOutSpec { value: out, script: to }], &own.change.1)?
                 }
                 None => {
                     let (sk, pk) = key_or_wallet(node, p, j["key"].as_str())?;
@@ -357,15 +455,60 @@ mod t20_tests {
         assert!(!e.contains("arcade inscriptions are sent on"), "the home chain is a ledger chain: {e}");
     }
 
-    /// An LTC-20 send is refused before anything is paid: its transfer note would be a scriptSig inscription,
-    /// which Litecoin's token index never reads.
+    /// A swap's own key can't write a Taproot note; a chain not kept or borrowed here pays for nothing.
     #[test]
-    fn an_ltc20_send_is_refused_before_anything_is_paid() {
+    fn an_ltc20_send_that_cant_be_made_is_refused_before_anything_is_paid() {
         let (_one, t) = crate::http::tests::node();
         for chain in ["ltc", "ltctest"] {
             for go in [false, true] {
+                let e = super::t20_send_with(&t.node, chain, "lite", "1", "ltc1qxyz", go, Some(&"11".repeat(32))).unwrap_err();
+                assert!(e.contains("Taproot") && e.contains("nothing was sent"), "{chain} {go}: {e}");
                 let e = super::t20_send(&t.node, chain, "lite", "1", "ltc1qxyz", go, None).unwrap_err();
-                assert!(e.contains("Taproot inscription") && e.contains("nothing was sent"), "{chain} {go}: {e}");
+                assert!(e.contains("neither installed nor borrowed here"), "{chain} {go}: {e}");
+            }
+        }
+        assert!(super::all(&t.node).is_empty(), "no job was started");
+    }
+
+    /// The note as crate::doginals writes it is a transfer to Litecoin's token index, and the coin it leaves on any of
+    /// the wallet's address kinds reaches any kind of recipient in an output the chain relays, whole and first.
+    #[test]
+    fn a_taproot_note_is_read_as_a_transfer_and_its_coin_reaches_every_kind_of_address() {
+        use arcade_ledger::{address, ord, ordwit, tokens};
+        use arcade_wallet::{ordtap, secp256k1, taproot, tx::Utxo, SecretKey};
+        let (_one, t) = crate::http::tests::node();
+        let p = crate::chains::find("ltc").unwrap();
+        let sk = SecretKey::from_slice(&[7; 32]).unwrap();
+        let pk = secp256k1::PublicKey::from_secret_key(secp256k1::SECP256K1, &sk);
+        let h = address::hash160(&pk.serialize());
+        let kinds = [address::p2pkh_script(&h), address::p2sh_script(&address::hash160(&address::p2wpkh_script(&h))), address::p2wpkh_script(&h), taproot::p2tr_script(&taproot::output_key(&pk).unwrap())];
+        let body = r#"{"amt":"2.5","op":"transfer","p":"ltc-20","tick":"lite"}"#;
+        let (proto, brc) = tokens::protocol(p).unwrap();
+        for (n, own) in kinds.iter().enumerate() {
+            let coin = |i: u8, value| Utxo { outpoint: arcade_chain::OutPoint { txid: arcade_chain::Hash256([i; 32]), vout: 1 }, value, script: own.clone() };
+            let postage = ordtap::postage_on(p, own);
+            let f = ordtap::Fields { content_type: super::CTYPE.as_bytes(), metadata: None, metaprotocol: None };
+            let i = ordtap::inscribe(p, &sk, &[sk], &[coin(1, 5_000_000)], own, &f, body.as_bytes(), own, postage, 1_000, 1_000, 0).unwrap();
+            assert!(i.commit.outputs.iter().all(|o| o.value >= ordtap::dust_on(p, &o.script_pubkey)), "kind {n}: every output of the commit is relayed");
+            let reveal = arcade_chain::Tx::parse_with(&i.reveal, &p.format).unwrap();
+            assert_eq!((reveal.outputs.len(), reveal.outputs[0].value, &reveal.outputs[0].script_pubkey), (1, postage, own), "kind {n}");
+            let e = ordwit::envelopes(&reveal).into_iter().next().unwrap();
+            let op = tokens::token_op(proto, brc, super::CTYPE, e.body.as_deref().unwrap());
+            assert!(matches!(&op, Some(tokens::Op::Transfer { tick, amt }) if tick == "lite" && amt == "2.5"), "kind {n}");
+            // The index's name for the owner is found again from the address the wallet shows.
+            let shown = address::wallet_address_of(own, p).unwrap();
+            assert_eq!(tokens::owner_of(p, &shown), ord::holder(p, own));
+            assert_eq!(tokens::owner_shown(p, &ord::holder(p, own)), shown);
+            for to in &kinds {
+                let out = super::delivered(p, postage, to);
+                assert!(out >= postage && out >= ordtap::dust_on(p, to));
+                let note = Utxo { outpoint: arcade_chain::OutPoint { txid: i.txid, vout: 0 }, value: postage, script: own.clone() };
+                let tx = super::build_keys(&t.node, p, &[sk], vec![note.clone()], vec![coin(2, 90_000), coin(3, 80_000)], vec![super::TxOutSpec { value: out, script: to.clone() }], own).unwrap();
+                assert_eq!((tx.inputs[0].prevout, tx.outputs[0].value, &tx.outputs[0].script_pubkey), (note.outpoint, out, to), "kind {n}");
+                let paid = postage + if tx.inputs.len() == 2 { 90_000 } else { 170_000 };
+                assert!(tx.outputs.iter().all(|o| o.value >= ordtap::dust_on(p, &o.script_pubkey)), "kind {n}");
+                let fee = paid - tx.outputs.iter().map(|o| o.value).sum::<u64>();
+                assert!(fee <= super::last_fee(&t.node, p), "kind {n}: {fee}");
             }
         }
     }

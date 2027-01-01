@@ -361,7 +361,18 @@ pub fn tick(db: &ChainDb, c: u16, t: &str) -> Option<Value> {
     db.store(c).read(|r| r.get(TICK, &k_tick(c, &t.to_lowercase()))).ok()?.and_then(|v| serde_json::from_slice(&v).ok())
 }
 
-/// Balances of an owner: [(tick, overall, transferable)] in base units.
+/// The name the balance rows give address `a` of chain `p` (crate::ord::holder's): a base58 address is its own name,
+/// a SegWit or Taproot one is its script in hex. What isn't an address of `p` stays as given.
+pub fn owner_of(p: &ChainParams, a: &str) -> String {
+    crate::address::script_for_address(p, a).map(|s| crate::ord::holder(p, &s)).unwrap_or_else(|| a.to_string())
+}
+
+/// The other way: an owner as the rows name it, as the address a person knows (a script without one stays as it is).
+pub fn owner_shown(p: &ChainParams, owner: &str) -> String {
+    hex::decode(owner).ok().and_then(|s| crate::address::wallet_address_of(&s, p)).unwrap_or_else(|| owner.to_string())
+}
+
+/// Balances of an owner, as the rows name it ([`owner_of`] an address): [(tick, overall, transferable)] in base units.
 pub fn balances(db: &ChainDb, c: u16, owner: &str) -> Vec<(String, String, String)> {
     let pre = KeyBuf::new().u16(c).var(owner_name(owner).as_bytes()).done();
     db.store(c)

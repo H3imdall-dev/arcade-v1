@@ -503,7 +503,7 @@ fn holdings(node: &Node) -> Value {
     }
     // DRC-20 / PRC-20 on the home chain (whole tokens, as a decimal string).
     for a in &ours {
-        for (tick, overall, transferable) in arcade_ledger::tokens::balances(&node.chain, c(node), a) {
+        for (tick, overall, transferable) in arcade_ledger::tokens::balances(&node.chain, c(node), &arcade_ledger::tokens::owner_of(node.params, a)) {
             let free = overall.parse::<u128>().unwrap_or(0).saturating_sub(transferable.parse::<u128>().unwrap_or(0));
             out.push(json!({"network": node.params.key, "kind": "token20", "asset": tick, "name": tick.to_uppercase(), "units": free.to_string(), "decimals": 18,
                             "amount": (free / 10u128.pow(18)).to_string()}));
@@ -617,7 +617,7 @@ fn chain_holdings(node: &Node, p: &'static arcade_chain::params::ChainParams) ->
         // Tokens on the swap key's own addresses only: a token lock writes its transfer note from there, so tokens
         // on another kind or tag slot can't be sold by a swap (review of PR 182). Coins above count every kind.
         for a in crate::coinsend::key_scripts(p, &pk).into_iter().map(|(a, _)| a) {
-            for (tick, overall, transferable) in arcade_ledger::tokens::balances(&node.chain, p.chain_no, &a) {
+            for (tick, overall, transferable) in arcade_ledger::tokens::balances(&node.chain, p.chain_no, &arcade_ledger::tokens::owner_of(p, &a)) {
                 let free = overall.parse::<u128>().unwrap_or(0).saturating_sub(transferable.parse::<u128>().unwrap_or(0));
                 *ticks.entry(tick).or_default() += free;
             }

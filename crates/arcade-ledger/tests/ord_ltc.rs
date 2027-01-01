@@ -224,7 +224,7 @@ fn ltc20_deploy_mint_transfer_and_a_transfer_lost_to_the_fee() {
     let p: &'static ChainParams = Box::leak(Box::new(p));
     db.add_indexer(p.chain_no, Arc::new(arcade_ledger::ord::OrdIndexer::new(&["tokens"]))).unwrap();
     db.connect_blocks(p, &[g.clone()]).unwrap();
-    let (sa, sb, sc) = (p2pkh(0xa0), p2pkh(0xb0), p2pkh(0xc0));
+    let (sa, sb, sc) = (p2pkh(0xa0), arcade_ledger::address::p2wpkh_script(&[0xb0; 20]), p2pkh(0xc0));
     let (a, b) = (arcade_ledger::ord::holder(p, &sa), arcade_ledger::ord::holder(p, &sb));
     let j = |s: &str| env("text/plain;charset=utf-8", s.as_bytes(), None);
 
@@ -253,4 +253,10 @@ fn ltc20_deploy_mint_transfer_and_a_transfer_lost_to_the_fee() {
     assert!(arcade_ledger::tokens::tick(&db, p.chain_no, "lite").is_some(), "deployed");
     assert_eq!(bal(&b), Some((e18(30), "0".into())), "B got the 30");
     assert_eq!(bal(&a), Some((e18(70), "0".into())), "A kept 70; the 10 sent as fee came back, transferable again 0");
+    // B's address is native SegWit: the rows name it by its script, and its ltc1 address finds them.
+    let shown = arcade_ledger::address::wallet_address_of(&sb, p).unwrap();
+    assert!(shown.starts_with("ltc1q") && bal(&shown).is_none());
+    assert_eq!(bal(&arcade_ledger::tokens::owner_of(p, &shown)), Some((e18(30), "0".into())));
+    assert_eq!((arcade_ledger::tokens::owner_shown(p, &b), arcade_ledger::tokens::owner_shown(p, &a)), (shown, a.clone()));
+    assert_eq!(arcade_ledger::tokens::owner_of(p, &a), a);
 }

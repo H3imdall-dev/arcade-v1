@@ -709,7 +709,7 @@ pub(crate) fn script_coins(node: &Node, p: &'static ChainParams, script: &[u8], 
     }
 }
 
-fn fee_kb(node: &Node, p: &ChainParams) -> (u64, u64) {
+pub(crate) fn fee_kb(node: &Node, p: &ChainParams) -> (u64, u64) {
     if p.chain_no == node.params.chain_no {
         return (crate::claims::FEE_PER_KB, crate::claims::DUST);
     }
@@ -727,6 +727,8 @@ pub(crate) fn build(node: &Node, p: &ChainParams, sk: &arcade_wallet::SecretKey,
 /// own key: Legacy, nested and native SegWit, Taproot).
 pub(crate) fn build_keys(node: &Node, p: &ChainParams, keys: &[arcade_wallet::SecretKey], first: Vec<Utxo>, coins: Vec<Utxo>, outs: Vec<TxOutSpec>, change: &[u8]) -> Result<Tx, String> {
     let (per_kb, dust) = fee_kb(node, p);
+    // Litecoin's own limit for change is over its policy's 1,000: less than it isn't relayed (crate::doginals' rates).
+    let dust = if arcade_ledger::ord::dialect(p) == arcade_ledger::ord::Dialect::Ord { dust.max(arcade_wallet::ordtap::dust_on(p, change)) } else { dust };
     let need: u64 = outs.iter().map(|o| o.value).sum();
     let mut ins = first;
     let mut have: u64 = ins.iter().map(|u| u.value).sum();
