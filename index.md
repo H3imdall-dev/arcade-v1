@@ -1,6 +1,6 @@
 # @strawberry/arcade-v1: issues and pull requests
 
-266 items, read from Arcade Git up to ARCADE block 27225.
+270 items, read from Arcade Git up to ARCADE block 27500.
 
 | # | Kind | State | By | Opened at block | Title |
 |---|---|---|---|---|---|
@@ -270,3 +270,7 @@
 | [#264](items/0264.md) | Pull request | open | @yourfirstname | 26807 | Mint review: a launch of a collection the site lists is the site's own |
 | [#265](items/0265.md) | Pull request | open | @yourfirstname | 27208 | Bitcoin Cash and CashTokens (beta): mainnet, testnet4 and chipnet |
 | [#266](items/0266.md) | Pull request | open | @yourfirstname | 27208 | LTC-20 tokens can be sent, and show on SegWit and Taproot addresses |
+| [#267](items/0267.md) | Pull request | open | @yourfirstname | 27243 | Kiko, the arcade's helper (experimental) |
+| [#268](items/0268.md) | Pull request | open | @yourfirstname | 27467 | BRC-20 tokens on Bitcoin and its testnet |
+| [#269](items/0269.md) | Pull request | open | @yourfirstname | 27467 | Child inscriptions: list them, make them, and keep a site's versions under its first deploy |
+| [#270](items/0270.md) | Pull request | open | @yourfirstname | 27491 | Serve inscriptions inscribed compressed (ord content encoding br/gzip) unpacked |
