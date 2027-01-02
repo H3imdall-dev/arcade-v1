@@ -2244,14 +2244,19 @@ fn content(x: &Ctx, id: &str, cap: usize) -> Value {
     content_of(x, id, None, cap)
 }
 
+/// A record's body with its content encoding (ord tag 9, kept as "encoding") undone.
+fn unpacked(meta: &Value, body: Vec<u8>) -> Vec<u8> {
+    arcade_ledger::ordwit::decoded(meta["encoding"].as_str().map(str::as_bytes), body)
+}
+
 /// Content preview from a record (ours, or another arcade's on Shared storage).
 fn content_of(x: &Ctx, id: &str, meta: Option<&Value>, cap: usize) -> Value {
     let got = match meta {
         None => ord::content(&x.node.chain, x.p, id).or_else(|_| match ord::inscription(&x.node.chain, x.p, id) {
-            Some(m) => ord::body_of(x.p, &m, &|h| tx_any(x, h).map(|t| t.0)).map(|b| (m["ct"].as_str().unwrap_or("").to_string(), b)),
+            Some(m) => ord::body_of(x.p, &m, &|h| tx_any(x, h).map(|t| t.0)).map(|b| (m["ct"].as_str().unwrap_or("").to_string(), unpacked(&m, b))),
             None => Err("no such inscription".into()),
         }),
-        Some(m) => ord::body_of(x.p, m, &|h| tx_any(x, h).map(|t| t.0)).map(|b| (m["ct"].as_str().unwrap_or("").to_string(), b)),
+        Some(m) => ord::body_of(x.p, m, &|h| tx_any(x, h).map(|t| t.0)).map(|b| (m["ct"].as_str().unwrap_or("").to_string(), unpacked(m, b))),
     };
     match got {
         Ok((ct, bytes)) => {

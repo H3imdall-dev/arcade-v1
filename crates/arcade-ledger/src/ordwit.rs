@@ -378,3 +378,66 @@ mod tests {
         assert_eq!(id_value(&v[..31]), None);
     }
 }
+
+/// The most an encoded body may unpack to (a compressed page or script; more is taken as a bomb and kept packed).
+pub const MAX_DECODED: usize = 32 << 20;
+
+/// An inscription's body as it is meant to be read: ord's content encoding (tag 9) undone. `br` (brotli) and `gzip`
+/// are unpacked, as ord serves them with their Content-Encoding for the browser to undo; no encoding, another one,
+/// a body that doesn't unpack, or one that unpacks past [`MAX_DECODED`] stays as inscribed.
+pub fn decoded(encoding: Option<&[u8]>, body: Vec<u8>) -> Vec<u8> {
+    use std::io::Read;
+    let Some(enc) = encoding.map(|e| String::from_utf8_lossy(e).trim().to_ascii_lowercase()) else { return body };
+    let mut out = Vec::new();
+    let ok = match enc.as_str() {
+        "br" => brotli_decompressor::Decompressor::new(&body[..], 4096).take(MAX_DECODED as u64 + 1).read_to_end(&mut out).is_ok(),
+        "gzip" => flate2::read::GzDecoder::new(&body[..]).take(MAX_DECODED as u64 + 1).read_to_end(&mut out).is_ok(),
+        _ => false,
+    };
+    if ok && out.len() <= MAX_DECODED { out } else { body }
+}
+
+#[cfg(test)]
+mod decoded_tests {
+    use super::*;
+
+    /// Litecoin ec0c599c…i0, a script inscribed brotli-compressed (tag 9 "br") that the page ba382a38…i0 loads: its
+    /// body unpacks to the script, as ord serves it.
+    #[test]
+    fn a_brotli_inscription_unpacks_to_its_script() {
+        let p = &arcade_chain::params::LITECOIN_MAIN;
+        let raw = hex::decode(include_str!("../testdata/ltc_brotli_js_tx.hex").trim()).unwrap();
+        let tx = arcade_chain::Tx::parse_with(&raw, &p.format).unwrap();
+        assert!(tx.txid.to_hex().starts_with("ec0c599c"));
+        let e = envelopes(&tx).into_iter().next().unwrap();
+        assert_eq!(e.content_encoding.as_deref(), Some(&b"br"[..]));
+        let packed = e.body.clone().unwrap();
+        let js = decoded(e.content_encoding.as_deref(), packed.clone());
+        assert!(js.len() > packed.len(), "unpacked {} from {}", js.len(), packed.len());
+        assert!(std::str::from_utf8(&js).is_ok(), "the script is text");
+    }
+
+    #[test]
+    fn gzip_unpacks_and_the_rest_stay_as_inscribed() {
+        use std::io::Write;
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(b"<p>arcade</p>").unwrap();
+        let gz = z.finish().unwrap();
+        assert_eq!(decoded(Some(b"gzip"), gz.clone()), b"<p>arcade</p>");
+        assert_eq!(decoded(Some(b" GZIP "), gz.clone()), b"<p>arcade</p>");
+        // No encoding, one we don't know, or a body that doesn't unpack: the bytes as inscribed.
+        assert_eq!(decoded(None, gz.clone()), gz);
+        assert_eq!(decoded(Some(b"zstd"), gz.clone()), gz);
+        assert_eq!(decoded(Some(b"br"), b"not brotli".to_vec()), b"not brotli");
+        assert_eq!(decoded(Some(b"gzip"), b"not gzip".to_vec()), b"not gzip");
+    }
+
+    #[test]
+    fn a_body_that_unpacks_past_the_cap_stays_packed() {
+        use std::io::Write;
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        z.write_all(&vec![0u8; MAX_DECODED + 1]).unwrap();
+        let bomb = z.finish().unwrap();
+        assert_eq!(decoded(Some(b"gzip"), bomb.clone()), bomb);
+    }
+}

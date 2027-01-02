@@ -1921,6 +1921,7 @@ fn content_depth(db: &ChainDb, p: &ChainParams, id: &str, depth: u32) -> std::re
             return content_depth(db, p, dl, depth + 1);
         }
     }
+    let body = crate::ordwit::decoded(meta["encoding"].as_str().map(str::as_bytes), body);
     Ok((meta["ct"].as_str().unwrap_or("").to_string(), body))
 }
 
@@ -1986,7 +1987,8 @@ pub fn read_from_txs(p: &ChainParams, id: &str, txs: &[Hash256], get_tx: &dyn Fn
         }
         let e = crate::ordwit::envelopes(&first).into_iter().nth(n as usize).ok_or("no such envelope")?;
         let delegate = e.delegate.as_deref().and_then(crate::ordwit::id_value).map(|(t, i)| iid_str(&iid_bytes(&t, i)));
-        return Ok(FromTxs { ctype: String::from_utf8_lossy(e.content_type.as_deref().unwrap_or_default()).into_owned(), body: e.body.unwrap_or_default(), delegate });
+        let body = crate::ordwit::decoded(e.content_encoding.as_deref(), e.body.unwrap_or_default());
+        return Ok(FromTxs { ctype: String::from_utf8_lossy(e.content_type.as_deref().unwrap_or_default()).into_owned(), body, delegate });
     }
     if n != 0 {
         return Err("an inscription here is its first piece's i0".into());

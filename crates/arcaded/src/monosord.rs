@@ -400,7 +400,7 @@ fn content_depth(node: &Node, p: &'static ChainParams, id: &str, depth: u32) -> 
                 }
             }
             let ct = String::from_utf8_lossy(env.content_type.as_deref().unwrap_or_default()).into_owned();
-            return Ok((ct, body, true));
+            return Ok((ct, ordwit::decoded(env.content_encoding.as_deref(), body), true));
         }
         return Err(format!("its transaction has no envelope {e}"));
     }
@@ -410,6 +410,7 @@ fn content_depth(node: &Node, p: &'static ChainParams, id: &str, depth: u32) -> 
         return Err("no such inscription".into());
     }
     let body = hex::decode(c["body"].as_str().unwrap_or("")).map_err(|_| "the lender's content isn't hex")?;
+    let body = ordwit::decoded(c["content_encoding"].as_str().map(str::as_bytes), body);
     Ok((c["content_type"].as_str().unwrap_or("").to_string(), body, false))
 }
 
